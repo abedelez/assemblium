@@ -18,10 +18,12 @@ extern mse_find_by_node, mse_get_video_frame
 extern canvas_find_by_node, canvas_create, canvas_get_info
 extern dom_get_shadow_root, dom_get_shadow_host
 extern css_get_ext
+extern g_ttf_base_rtl
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
 %define LFLAG_FIXED         0x40
 %define LFLAG_STICKY        0x80
+%define LFLAG_RTL           0x00020000      ; LKIND_TEXT / any line item: base direction is RTL
 %define LFLAG_SHADOW_INSET  0x00010000      ; LKIND_BOX_SHADOW: CSS inset shadow flag
 %define LFLAG_DEFER_C       0x00040000      ; temporary: deferred center align inside auto-width STF box
 %define LFLAG_DEFER_R       0x00080000      ; temporary: deferred right align inside auto-width STF box
@@ -454,6 +456,102 @@ lay_add_hit:
     ret
 
 ; ============================================================================
+; Internal helper: lay_resolve_align(rsi=node) -> ecx = ALIGN_LEFT/CENTER/RIGHT
+; text-align:start / end depend on the direction of the node (ALIGN_RTL bit).
+; Clobbers ecx, edx.
+; ============================================================================
+lay_resolve_align:
+    movzx ecx, byte [rsi + NODE_STYLE_ALIGN]
+    mov edx, ecx
+    shr edx, 7                  ; dl = direction is rtl
+    and ecx, 0x7F
+    cmp ecx, ALIGN_START
+    jne .chk_end
+    xor ecx, ecx
+    test dl, dl
+    jz .ret
+    mov ecx, ALIGN_RIGHT
+    ret
+.chk_end:
+    cmp ecx, ALIGN_END
+    jne .ret
+    mov ecx, ALIGN_RIGHT
+    test dl, dl
+    jz .ret
+    xor ecx, ecx
+.ret:
+    ret
+
+; ============================================================================
+; Internal helper: lay_mirror_line(rbx=ctx)
+; If any item of the current line has LFLAG_RTL, mirror the X of all items and
+; hits of the line inside [left_x, line_max_x], so inline boxes run right to left.
+; Preserves all registers except flags.
+; ============================================================================
+lay_mirror_line:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov r9, [rbx + LCTX_LAY]
+    mov r10d, [rbx + LCTX_LINE_START_I]
+    mov r11d, [r9 + LAY_ITEM_COUNT]
+    mov rsi, [r9 + LAY_ITEMS_PTR]
+    mov ecx, r10d
+.m_scan:
+    cmp ecx, r11d
+    jge .m_ret
+    mov rax, rcx
+    shl rax, 6
+    test dword [rsi + rax + LITEM_FLAGS], LFLAG_RTL
+    jnz .m_go
+    inc ecx
+    jmp .m_scan
+.m_go:
+    mov r8d, [rbx + LCTX_LEFT_X]
+    add r8d, [rbx + LCTX_LINE_MAX_X]    ; x' = left + max - x - w
+.m_loop:
+    cmp r10d, r11d
+    jge .m_hits
+    mov rax, r10
+    shl rax, 6
+    mov edx, r8d
+    sub edx, [rsi + rax + LITEM_X]
+    sub edx, [rsi + rax + LITEM_W]
+    mov [rsi + rax + LITEM_X], edx
+    inc r10d
+    jmp .m_loop
+.m_hits:
+    mov r10d, [rbx + LCTX_LINE_START_H]
+    mov r11d, [r9 + LAY_HIT_COUNT]
+    mov rsi, [r9 + LAY_HITS_PTR]
+.mh_loop:
+    cmp r10d, r11d
+    jge .m_ret
+    mov rax, r10
+    shl rax, 5
+    mov edx, r8d
+    sub edx, [rsi + rax + HIT_X]
+    sub edx, [rsi + rax + HIT_W]
+    mov [rsi + rax + HIT_X], edx
+    inc r10d
+    jmp .mh_loop
+.m_ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+; ============================================================================
 ; Internal helper: lay_flush_line(rbx=ctx, edi=force_advance)
 ; Centers/right-aligns all items & hits emitted on the current line, then
 ; advances cur_y by line_h and resets cur_x = left_x.
@@ -483,6 +581,7 @@ lay_flush_line:
     jle .hc_align
     mov [rbx + LCTX_STF_MAX_R], eax
 .hc_align:
+    call lay_mirror_line
     ; Check horizontal alignment (ALIGN_CENTER=1, ALIGN_RIGHT=2)
     mov ecx, [rbx + LCTX_ALIGN]
     test ecx, ecx
@@ -730,6 +829,15 @@ lay_emit_text_slice:
     mov [rax + LITEM_PTR], r12
     mov [rax + LITEM_LEN], r13d
     mov edi, [rsp + 8]
+    test r14d, r14d
+    js .ets_no_rtl
+    mov r10, [rbx + LCTX_NODES]
+    movsxd rcx, r14d
+    shl rcx, 7
+    test byte [r10 + rcx + NODE_STYLE_ALIGN], ALIGN_RTL
+    jz .ets_no_rtl
+    or edi, LFLAG_RTL
+.ets_no_rtl:
     mov [rax + LITEM_FLAGS], edi        ; legacy LFLAG_*
     mov [rax + LITEM_NODE_IDX], r14d
 
@@ -3170,7 +3278,8 @@ lay_layout_tr_row:
     lea r8, [rbp - 656]
     mov [r8 + r14 * 4], edx
 
-    movzx ecx, byte [rax + NODE_STYLE_ALIGN]
+    mov rsi, rax
+    call lay_resolve_align
     mov [rbx + LCTX_ALIGN], ecx
     cmp dword [rax + NODE_TAG_ID], TAG_TH
     jne .c_wt
@@ -3556,6 +3665,12 @@ lay_layout_flex:
     mov [rbp - 120], ecx        ; rev (1 for row-reverse / column-reverse)
     and eax, 0x7F
     mov [rbp - 44], eax         ; dir (FLEX_DIR_ROW / FLEX_DIR_COL)
+    test eax, eax               ; FLEX_DIR_ROW: an RTL container starts at the right (reverse order)
+    jnz .rtl_row_done
+    test byte [rdi + NODE_STYLE_ALIGN], ALIGN_RTL
+    jz .rtl_row_done
+    xor dword [rbp - 120], 1
+.rtl_row_done:
     movzx eax, byte [rdi + NODE_STYLE_FLEX_JUST]
     mov [rbp - 48], eax         ; just
     movzx eax, byte [rdi + NODE_STYLE_FLEX_ALIGN]
@@ -4245,6 +4360,18 @@ lay_layout_flex:
     mov r10d, [rbp - 68]        ; start_x = orig_left
     mov r11d, [rbp - 56]        ; step_gap = col_gap
     mov ecx, [rbp - 48]         ; just
+    cmp dword [rbp - 120], 0
+    je .pj_dispatch
+    ; Reversed main axis (row-reverse, or RTL row): flex-start is the right edge
+    test ecx, ecx
+    jnz .pj_rev_end
+    mov ecx, FLEX_JUST_END
+    jmp .pj_dispatch
+.pj_rev_end:
+    cmp ecx, FLEX_JUST_END
+    jne .pj_dispatch
+    xor ecx, ecx
+.pj_dispatch:
     cmp ecx, FLEX_JUST_CENTER
     je .pj_center
     cmp ecx, FLEX_JUST_END
@@ -4634,6 +4761,23 @@ lay_layout_flex:
     pop r12
     pop rbp
     ret
+
+; Mirror a grid cell box [x, r) inside the grid container when its direction is RTL.
+; %1 = x register, %2 = right-edge register. Uses edi, [rbp-52] = orig_left, [rbp-56] = orig_right,
+; [rbp-760] = container node.
+%macro GRID_RTL_MIRROR 2
+    mov rdi, [rbp - 760]
+    test byte [rdi + NODE_STYLE_ALIGN], ALIGN_RTL
+    jz %%skip
+    mov edi, [rbp - 52]
+    add edi, [rbp - 56]         ; left + right
+    xchg %1, %2
+    neg %1
+    add %1, edi                 ; new x = left + right - old right
+    neg %2
+    add %2, edi                 ; new right = left + right - old x
+%%skip:
+%endmacro
 
 ; ============================================================================
 ; Internal helper: lay_layout_grid(rbx=ctx, rdi=container_node_ptr)
@@ -5034,6 +5178,7 @@ lay_layout_grid:
     jl .gmr1_walk
     mov edx, [rbp - 56]
 .gmr1_walk:
+    GRID_RTL_MIRROR eax, edx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], edx
     mov [rbx + LCTX_CUR_X], eax
@@ -5223,6 +5368,7 @@ lay_layout_grid:
     jl .gmr2_walk
     mov edx, [rbp - 56]
 .gmr2_walk:
+    GRID_RTL_MIRROR eax, edx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], edx
     mov [rbx + LCTX_CUR_X], eax
@@ -5380,6 +5526,7 @@ lay_layout_grid:
     jl .gcr_ok
     mov ecx, [rbp - 56]
 .gcr_ok:
+    GRID_RTL_MIRROR eax, ecx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], ecx
     mov [rbx + LCTX_CUR_X], eax
@@ -8531,9 +8678,13 @@ lay_walk_node:
 .tag_p:
     xor edi, edi
     call lay_flush_line
-    movzx ecx, byte [r13 + NODE_STYLE_ALIGN]
+    mov rsi, r13
+    call lay_resolve_align
     test ecx, ecx
-    jz .p_mt_chk
+    jnz .p_mt_chk_st
+    cmp dword [rbx + LCTX_ALIGN], ALIGN_RIGHT   ; explicit left inside a right-aligned block
+    jne .p_mt_chk
+.p_mt_chk_st:
     mov [rbx + LCTX_ALIGN], ecx
 .p_mt_chk:
     mov r8, [rsp + 144]
@@ -9010,7 +9161,9 @@ lay_walk_node:
     jmp .restore_ctx
 .td_has_kids:
     ; Respect explicit <td align="center"> (e.g. Google search box cell)
-    cmp byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
+    movzx ecx, byte [r13 + NODE_STYLE_ALIGN]
+    and ecx, 0x7F
+    cmp ecx, ALIGN_CENTER
     jne .td_gap
     xor edi, edi
     call lay_flush_line
@@ -10698,9 +10851,13 @@ lay_walk_node:
 .generic_block:
     xor edi, edi
     call lay_flush_line
-    movzx ecx, byte [r13 + NODE_STYLE_ALIGN]
+    mov rsi, r13
+    call lay_resolve_align
     test ecx, ecx
-    jz .gb_flags
+    jnz .gb_flags_st
+    cmp dword [rbx + LCTX_ALIGN], ALIGN_RIGHT   ; explicit left inside a right-aligned block
+    jne .gb_flags
+.gb_flags_st:
     mov [rbx + LCTX_ALIGN], ecx
 .gb_flags:
     mov dword [rsp + 60], 1
@@ -14452,6 +14609,10 @@ layout_paint:
 .pt_find_done:
     mov edx, [rbp - 124]        ; restore screen_y
 .pt_draw_txt:
+    mov eax, [rcx + LITEM_FLAGS]
+    shr eax, 17
+    and eax, 1
+    mov [rel g_ttf_base_rtl], al        ; base direction for the shaper (mixed RTL/LTR order)
     mov eax, [rcx + LITEM_FG]
     push rcx
     mov ecx, [rcx + LITEM_FLAGS]
@@ -14469,6 +14630,7 @@ layout_paint:
     mov [rsp + 8], r10
     call fb_draw_text_styled
     add rsp, 16
+    mov byte [rel g_ttf_base_rtl], 0
     jmp .next_item
 
 .paint_image:
