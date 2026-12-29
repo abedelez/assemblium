@@ -1007,6 +1007,58 @@ def test_svg_css_paint():
     print(f"[PASS] SVG CSS paint: {len(cases)} cases (fill, stroke, stroke-width, fill-opacity, inheritance, cascade order)")
 
 
+def test_font_face_family():
+    """A web font (@font-face) applies only to text whose font-family names it.
+
+    Uses the DejaVu fonts that the renderer already needs. The checks compare screenshots.
+    """
+    d = "file:///usr/share/fonts/truetype/dejavu/"
+    serif, serif_b = d + "DejaVuSerif.ttf", d + "DejaVuSerif-Bold.ttf"
+    mono = d + "DejaVuSansMono.ttf"
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;font-size:26px;background:#fff}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "200", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    def face(fam, url, weight=None):
+        w = f"font-weight:{weight};" if weight else ""
+        return '@font-face{font-family:%s;%ssrc:url(%s) format("truetype")}' % (fam, w, url)
+
+    text = "Hamburgefonstiv 0123"
+    plain = f"<p>{text}</p>"
+    with tempfile.TemporaryDirectory() as td:
+        base = shot(td, "base", "", plain)
+        # 1. a face that no text uses changes nothing
+        assert shot(td, "unused", face("Zzz", serif), plain) == base, "unused @font-face changed other text"
+        # 2. a face applies to its own family only
+        used = shot(td, "used", face("Fa", serif) + ".w{font-family:Fa}", f'<p class="w">{text}</p>')
+        assert used != base, "font-family did not select the web font"
+        mixed = shot(td, "mixed", face("Fa", serif) + ".w{font-family:Fa}", f'<p class="w">{text}</p>' + plain)
+        assert mixed != used and mixed != base, "mixed page unexpected"
+        # 3. two families map to different fonts, and the last rule does not win
+        two_a = shot(td, "two_a", face("Fa", serif) + face("Fb", mono) + ".a{font-family:Fa}", f'<p class="a">{text}</p>')
+        two_b = shot(td, "two_b", face("Fa", serif) + face("Fb", mono) + ".b{font-family:Fb}", f'<p class="b">{text}</p>')
+        assert two_a == used, "first family lost to the last rule"
+        assert two_a != two_b, "families look the same"
+        # 4. names match without regard to case and quotes; the first name of a list counts
+        for name, css in (("case", ".w{font-family:\"FA\"}"), ("list", ".w{font-family:'Fa', sans-serif}")):
+            assert shot(td, name, face("Fa", serif) + css, f'<p class="w">{text}</p>') == used, f"family name match: {name}"
+        # 5. weight: a bold face is used for bold text of its family
+        wb = shot(td, "wb", face("Fw", serif) + face("Fw", serif_b, 700) + ".w{font-family:Fw;font-weight:700}", f'<p class="w">{text}</p>')
+        ref = shot(td, "wref", face("Fr", serif_b) + ".w{font-family:Fr}", f'<p class="w">{text}</p>')
+        assert wb == ref, "bold text of a family did not use its bold face"
+        wr = shot(td, "wr", face("Fw", serif) + face("Fw", serif_b, 700) + ".w{font-family:Fw}", f'<p class="w">{text}</p>')
+        assert wr == used, "regular text of a family used the bold face"
+    print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -1019,6 +1071,7 @@ if __name__ == "__main__":
     test_persian_shaping()
     test_rtl_direction()
     test_svg_css_paint()
+    test_font_face_family()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

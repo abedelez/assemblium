@@ -62,6 +62,8 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_SHADOW_INSET   0x02000000
 %define CEPM_HAS_MASK       0x04000000
 %define CEPM_SERIF          0x08000000
+%define FF_MAX              8
+%define FF_STRIDE           256
 %define CEPM_BASIS_ZERO     0x10000000
 %define CEPM_ROTATED        0x20000000
 
@@ -118,8 +120,9 @@ g_import_count:     resd 1
 g_ext_import_count: resd 1
 g_import_lens:      resd CSS_MAX_IMPORTS
 g_import_urls:      resb (CSS_MAX_IMPORTS * CSS_IMPORT_STRIDE)
-g_fontface_url_len: resd 1
-g_fontface_url:     resb 512
+g_ff_count:         resd 1
+alignb 8
+g_ff_tab:           resb (FF_MAX * FF_STRIDE)   ; per face: hash, family id, bold, url_len, url[240]
 g_grid_area_cnt:    resd 1
 alignb 8
 g_grid_areas:       resb (64 * 24)      ; (dword node_idx, dword pad, qword ptr, qword len)
@@ -388,6 +391,10 @@ cv_at_container:    db "@container", 0
 cv_at_scope:        db "@scope", 0
 cv_at_import:       db "@import", 0
 cv_at_fontface:     db "@font-face", 0
+cv_ff_family:       db "font-family", 0
+cv_ff_weight:       db "font-weight", 0
+cv_ff_italic:       db "italic", 0
+cv_ff_oblique:      db "oblique", 0
 cv_at_keyframes:    db "@keyframes", 0
 cv_max_width_c:     db "max-width", 0
 cv_min_width_c:     db "min-width", 0
@@ -850,7 +857,7 @@ named_colors:
 section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
-global css_get_ext, css_get_fontface_url, css_get_import_url, css_set_viewport
+global css_get_ext, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
 
 ; ============================================================================
 ; css_set_viewport(edi=w, esi=h)
@@ -940,36 +947,132 @@ css_get_ext:
     ret
 
 ; ============================================================================
-; css_get_fontface_url(rdi=out_ptr, rsi=out_len) -> eax = length (0 if none)
+; css_hash_family(rdi=ptr, rsi=len) -> eax = FNV-1a hash of the first font family name
+; in a font-family value (quotes and edge spaces skipped, ASCII case folded), 0 if none.
+; Uses only rax, rcx, rdx, rdi, rsi.
 ; ============================================================================
-css_get_fontface_url:
-    mov eax, [rel g_fontface_url_len]
-    test eax, eax
-    jle .none
-    test rdi, rdi
-    jz .ret_len
-    cmp rsi, 2
-    jb .none
+css_hash_family:
+.skip:
+    test rsi, rsi
+    jz .empty
+    movzx eax, byte [rdi]
+    cmp eax, ' '
+    je .adv
+    cmp eax, 9
+    je .adv
+    cmp eax, 10
+    je .adv
+    cmp eax, 13
+    je .adv
+    cmp eax, '"'
+    je .adv
+    cmp eax, "'"
+    je .adv
+    jmp .go
+.adv:
+    inc rdi
     dec rsi
-    mov ecx, eax
-    cmp rcx, rsi
-    jbe .cp
-    mov ecx, esi
-.cp:
-    push rcx
-    push rdi
-    lea rsi, [rel g_fontface_url]
-    mov edx, ecx
-    call mem_copy
-    pop rdi
-    pop rcx
-    mov byte [rdi + rcx], 0
-    mov eax, ecx
-    ret
-.ret_len:
-    ret
-.none:
+    jmp .skip
+.go:
+    mov eax, 0x811C9DC5
+    xor edx, edx                ; pending space flag
+.lp:
+    test rsi, rsi
+    jz .fin
+    movzx ecx, byte [rdi]
+    cmp ecx, ','
+    je .fin
+    cmp ecx, '"'
+    je .fin
+    cmp ecx, "'"
+    je .fin
+    cmp ecx, ';'
+    je .fin
+    cmp ecx, '!'
+    je .fin
+    cmp ecx, ' '
+    je .space
+    cmp ecx, 9
+    je .space
+    cmp ecx, 10
+    je .space
+    cmp ecx, 13
+    je .space
+    test edx, edx
+    jz .fold
+    xor eax, ' '
+    imul eax, eax, 16777619
+    xor edx, edx
+.fold:
+    cmp ecx, 'A'
+    jb .mix
+    cmp ecx, 'Z'
+    ja .mix
+    or ecx, 0x20
+.mix:
+    xor eax, ecx
+    imul eax, eax, 16777619
+    jmp .nx
+.space:
+    mov edx, 1
+.nx:
+    inc rdi
+    dec rsi
+    jmp .lp
+.fin:
+    cmp eax, 0x811C9DC5
+    jne .nz
+.empty:
     xor eax, eax
+    ret
+.nz:
+    test eax, eax
+    jnz .ret
+    mov eax, 1
+.ret:
+    ret
+
+; ============================================================================
+; css_font_face_id(edi=family hash) -> eax = family id (1..8) of a loaded @font-face, 0 if none
+; Preserves all registers except rax.
+; ============================================================================
+css_font_face_id:
+    push rcx
+    push rdx
+    xor eax, eax
+    test edi, edi
+    jz .out
+    mov ecx, [rel g_ff_count]
+    test ecx, ecx
+    jz .out
+    lea rdx, [rel g_ff_tab]
+.lp:
+    cmp [rdx], edi
+    je .hit
+    add rdx, FF_STRIDE
+    dec ecx
+    jnz .lp
+    jmp .out
+.hit:
+    mov eax, [rdx + 4]
+.out:
+    pop rdx
+    pop rcx
+    ret
+
+; ============================================================================
+; css_font_face_entry(edi=index) -> rax = entry (hash, family id, bold, url_len dwords, then
+; url bytes at +16), 0 if none. Clobbers rdx.
+; ============================================================================
+css_font_face_entry:
+    xor eax, eax
+    cmp edi, [rel g_ff_count]
+    jae .r
+    mov eax, edi
+    shl eax, 8
+    lea rdx, [rel g_ff_tab]
+    add rax, rdx
+.r:
     ret
 
 ; ============================================================================
@@ -6603,6 +6706,8 @@ css_parse_font_shorthand:
     and eax, CEPM_SERIF
     and dword [r15 + CE_POS_MASK], ~CEPM_SERIF
     or [r15 + CE_POS_MASK], eax
+    mov eax, [rdx + CE_FONT_HASH]
+    mov [r15 + CE_FONT_HASH], eax
     jmp .done
 
 .chk_mono:
@@ -8730,6 +8835,15 @@ css_parse_inline_prop:
     jmp .done
 
 .do_font_family:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .ff_hash_done
+    mov rdi, r14
+    mov rsi, r15
+    call css_hash_family
+    mov r8, [rel g_css_cur_ext]
+    mov [r8 + CE_FONT_HASH], eax
+.ff_hash_done:
     mov r8, [rel g_css_cur_ext]
     mov rdi, r14
     mov rsi, r15
@@ -14230,14 +14344,101 @@ css_eval_supports:
 
 ; ============================================================================
 ; Internal: css_parse_fontface_body(rdi=body_ptr, rsi=body_len)
+; Records one face (family hash, bold flag, first url) in g_ff_tab; up to FF_MAX faces.
+; Faces without font-family, and italic or oblique faces, are skipped.
 ; ============================================================================
 css_parse_fontface_body:
     push rbx
     push r12
     push r13
+    push r14
+    push r15
+    sub rsp, 16
     mov r12, rdi
     mov r13, rsi
-    xor rbx, rbx
+    cmp dword [rel g_ff_count], FF_MAX
+    jae .done
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_italic]
+    mov ecx, 6
+    call str_find_substr_ci
+    test rax, rax
+    jns .done
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_oblique]
+    mov ecx, 7
+    call str_find_substr_ci
+    test rax, rax
+    jns .done
+    ; family hash
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_family]
+    mov ecx, 11
+    call str_find_substr_ci
+    test rax, rax
+    js .done
+    lea rbx, [rax + 11]
+.fam_colon:
+    cmp rbx, r13
+    jae .done
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .fam_colon
+    lea rdi, [r12 + rbx]
+    mov rsi, r13
+    sub rsi, rbx
+    call css_hash_family
+    test eax, eax
+    jz .done
+    mov r14d, eax
+    ; weight: 600..900 or "bold" -> bold
+    xor r15d, r15d
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_weight]
+    mov ecx, 11
+    call str_find_substr_ci
+    test rax, rax
+    js .url
+    lea rbx, [rax + 11]
+.w_colon:
+    cmp rbx, r13
+    jae .url
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .w_colon
+.w_ws:
+    cmp rbx, r13
+    jae .url
+    mov al, [r12 + rbx]
+    cmp al, ' '
+    je .w_adv
+    cmp al, 9
+    je .w_adv
+    cmp al, 10
+    je .w_adv
+    cmp al, 13
+    je .w_adv
+    or al, 0x20
+    cmp al, 'b'
+    je .w_bold
+    cmp al, '6'
+    jb .url
+    cmp al, '9'
+    ja .url
+.w_bold:
+    mov r15d, 1
+    jmp .url
+.w_adv:
+    inc rbx
+    jmp .w_ws
+.url:
+    xor ebx, ebx
 .scan:
     lea rax, [rbx + 4]
     cmp rax, r13
@@ -14252,7 +14453,7 @@ css_parse_fontface_body:
     jmp .scan
 .found_url:
     add rbx, 4
-    mov r8, rbx
+    mov [rsp], rbx
 .find_rp:
     cmp rbx, r13
     jae .done
@@ -14261,6 +14462,7 @@ css_parse_fontface_body:
     inc rbx
     jmp .find_rp
 .got_rp:
+    mov r8, [rsp]
     lea rdi, [r12 + r8]
     mov rsi, rbx
     sub rsi, r8
@@ -14282,20 +14484,58 @@ css_parse_fontface_body:
 .store:
     test r9, r9
     jz .done
-    cmp r9, 511
+    cmp r9, 239
     jbe .len_ok
-    mov r9, 511
+    mov r9, 239
 .len_ok:
-    lea rdi, [rel g_fontface_url]
+    mov [rsp + 8], r9
+    mov ecx, [rel g_ff_count]
+    mov eax, ecx
+    shl eax, 8
+    lea rbx, [rel g_ff_tab]
+    add rbx, rax                ; new entry
+    ; family id: that of an earlier face with the same hash, else max id + 1
+    xor esi, esi                ; max id
+    xor eax, eax                ; found id
+    lea rdx, [rel g_ff_tab]
+    test ecx, ecx
+    jz .id_done
+.id_lp:
+    mov edi, [rdx + 4]
+    cmp edi, esi
+    jbe .id_nomax
+    mov esi, edi
+.id_nomax:
+    cmp [rdx], r14d
+    jne .id_next
+    test eax, eax
+    jnz .id_next
+    mov eax, edi
+.id_next:
+    add rdx, FF_STRIDE
+    dec ecx
+    jnz .id_lp
+.id_done:
+    test eax, eax
+    jnz .have_id
+    lea eax, [rsi + 1]
+.have_id:
+    mov [rbx], r14d
+    mov [rbx + 4], eax
+    mov [rbx + 8], r15d
+    mov rax, [rsp + 8]
+    mov [rbx + 12], eax
+    lea rdi, [rbx + 16]
     mov rsi, r8
-    mov rdx, r9
-    push r9
+    mov rdx, rax
     call mem_copy
-    pop r9
-    lea rax, [rel g_fontface_url]
-    mov byte [rax + r9], 0
-    mov [rel g_fontface_url_len], r9d
+    mov rax, [rsp + 8]
+    mov byte [rbx + 16 + rax], 0
+    inc dword [rel g_ff_count]
 .done:
+    add rsp, 16
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -19603,6 +19843,8 @@ css_style_subtree:
     mov [r8 + CE_LETTER_SP], ecx
     mov ecx, [rax + CE_FONT_WEIGHT]
     mov [r8 + CE_FONT_WEIGHT], ecx
+    mov ecx, [rax + CE_FONT_HASH]
+    mov [r8 + CE_FONT_HASH], ecx
     mov ecx, [rax + CE_TEXT_DEC]
     and ecx, 0x38               ; text-transform bits
     or [r8 + CE_TEXT_DEC], ecx
@@ -20299,7 +20541,7 @@ css_apply_document:
 
     mov dword [rel g_css_keyframes], 0
     mov dword [rel g_css_root_font_px], 16
-    mov dword [rel g_fontface_url_len], 0
+    mov dword [rel g_ff_count], 0
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0
     mov dword [rel g_mask_url_pos], 0

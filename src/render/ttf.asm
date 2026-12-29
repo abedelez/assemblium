@@ -19,7 +19,9 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       7
+%define TTF_MAX_FONTS       15
+%define TF_SLOT_WEB0        7           ; web @font-face slots 7..14
+%define TTF_WEB_SLOTS       8
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -193,6 +195,9 @@ g_ttf_cmap4_segs:   resd 1
 g_ttf_cmap12_groups: resd 1
 g_ttf_font_cnt:     resd 1
 g_ttf_style:        resd 1
+g_ttf_load_slot:    resd 1                  ; slot that ttf_load_memory fills (0 = primary)
+g_ttf_web_fam:      resb TTF_WEB_SLOTS      ; family id of each web slot
+g_ttf_web_bold:     resb TTF_WEB_SLOTS      ; 1 if the face is bold
 g_ttf_clip_active:  resd 1
 g_ttf_clip_x0:      resd 1
 g_ttf_clip_y0:      resd 1
@@ -228,7 +233,7 @@ g_ttf_max_y:        resq 1
 
 section .text
 
-global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
+global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats, ttf_set_load_slot, ttf_web_reset, g_ttf_load_slot
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
 global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
@@ -429,10 +434,11 @@ ttf_is_active:
 
 ; ============================================================================
 ; ttf_set_style(edi=style_flags)
-; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif
+; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif,
+; bits 4..7 = web font family id (0 = none)
 ; ============================================================================
 ttf_set_style:
-    and edi, 15
+    and edi, 0xFF
     mov [rel g_ttf_style], edi
     ret
 
@@ -957,7 +963,10 @@ _ttf_ensure_buffers:
 ; ============================================================================
 ttf_load_memory:
     push rbx
+    mov eax, [rel g_ttf_load_slot]
+    imul eax, eax, TF_STRUCT_SIZE
     lea rbx, [rel g_ttf_fonts]
+    add rbx, rax
     mov rdx, rbx
     call _ttf_parse_sfnt_into
     test eax, eax
@@ -979,6 +988,53 @@ ttf_load_memory:
 .fail:
     xor eax, eax
     pop rbx
+    ret
+
+; ============================================================================
+; ttf_set_load_slot(edi=slot, esi=family id, edx=bold)
+; Selects the font slot that the next ttf_load_memory fills. For a web slot
+; (TF_SLOT_WEB0..) it also records the family id and the weight of the face.
+; ============================================================================
+ttf_set_load_slot:
+    mov [rel g_ttf_load_slot], edi
+    sub edi, TF_SLOT_WEB0
+    jb .r
+    cmp edi, TTF_WEB_SLOTS
+    jae .r
+    lea rax, [rel g_ttf_web_fam]
+    mov [rax + rdi], sil
+    lea rax, [rel g_ttf_web_bold]
+    mov [rax + rdi], dl
+.r:
+    ret
+
+; ============================================================================
+; ttf_web_reset()
+; Drops the web fonts of the previous page: the web slots become inactive and,
+; if any was active, the glyph cache is cleared. Load target goes back to slot 0.
+; ============================================================================
+ttf_web_reset:
+    mov dword [rel g_ttf_load_slot], 0
+    lea rdx, [rel g_ttf_fonts + TF_SLOT_WEB0 * TF_STRUCT_SIZE]
+    xor eax, eax                ; any active
+    mov ecx, TTF_WEB_SLOTS
+.lp:
+    cmp dword [rdx + TF_ACTIVE], 0
+    je .nx
+    mov dword [rdx + TF_ACTIVE], 0
+    mov eax, 1
+.nx:
+    add rdx, TF_STRUCT_SIZE
+    dec ecx
+    jnz .lp
+    test eax, eax
+    jz .r
+    cmp qword [rel g_ttf_cache_ptr], 0
+    je .r
+    sub rsp, 8
+    call _ttf_ensure_buffers
+    add rsp, 8
+.r:
     ret
 
 ; ============================================================================
@@ -2488,7 +2544,7 @@ _ttf_get_glyph_slot:
 
     ; Pack style_key into high 16 bits of cache key: key_px = (style << 16) | px_size
     mov edx, [rel g_ttf_style]
-    and edx, 7
+    and edx, 0xFF
     mov eax, edx
     shl eax, 16
     or eax, r13d                ; eax = key_px
@@ -2527,6 +2583,61 @@ _ttf_get_glyph_slot:
     push r15
     sub rsp, 8                  ; align stack: 3 + 1 + 2 pushes = 6 (even) + 8 = aligned!
     lea r14, [rel g_ttf_fonts]
+    ; Web family (style bits 4..7): try its faces first, the face with the wanted weight
+    ; before the others; if none has the glyph, use the normal order below.
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    jz .no_web
+    push 0                      ; candidate font ptr (any weight)
+    push 0                      ; candidate glyph id
+    xor r15d, r15d              ; web slot index
+.web_lp:
+    lea rcx, [rel g_ttf_web_fam]
+    movzx edx, byte [rcx + r15]
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    cmp edx, eax
+    jne .web_next
+    lea eax, [r15 + TF_SLOT_WEB0]
+    imul rdx, rax, TF_STRUCT_SIZE
+    lea rdi, [r14 + rdx]
+    cmp dword [rdi + TF_ACTIVE], 0
+    je .web_next
+    mov esi, r12d
+    push rdi
+    sub rsp, 8
+    call _ttf_find_glyph_in_font
+    add rsp, 8
+    pop rdi
+    test eax, eax
+    jz .web_next
+    lea rcx, [rel g_ttf_web_bold]
+    movzx edx, byte [rcx + r15]
+    mov ecx, [rel g_ttf_style]
+    and ecx, 1
+    cmp edx, ecx
+    je .web_exact
+    cmp qword [rsp + 8], 0
+    jne .web_next
+    mov [rsp + 8], rdi
+    mov [rsp], rax
+.web_next:
+    inc r15d
+    cmp r15d, TTF_WEB_SLOTS
+    jb .web_lp
+    mov rdx, [rsp + 8]
+    mov rax, [rsp]
+    add rsp, 16
+    test rdx, rdx
+    jnz .fb_done
+    jmp .no_web
+.web_exact:
+    mov rdx, rdi
+    add rsp, 16
+    jmp .fb_done
+.no_web:
     mov eax, [rel g_ttf_style]
     test eax, TTF_STYLE_MONO
     jnz .ord_mono

@@ -17,7 +17,7 @@ extern mp4_video_get_state
 extern mse_find_by_node, mse_get_video_frame
 extern canvas_find_by_node, canvas_create, canvas_get_info
 extern dom_get_shadow_root, dom_get_shadow_host
-extern css_get_ext
+extern css_get_ext, css_font_face_id
 extern g_ttf_base_rtl
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
@@ -55,6 +55,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define TSTYLE_UNDERLINE    0x10
 %define TSTYLE_STRIKE       0x20
 %define TSTYLE_SERIF        0x40
+%define TSTYLE_FAMILY       0xF00           ; web font family id << 8 (0 = none)
 %define LCTX_TS_NOWRAP      0x80            ; internal LCTX_TSTYLE flag: white-space: nowrap
 
 ; Note: CE_* and CEEF_* (CE_SIZE = 320) are defined in include/abi.inc!
@@ -718,7 +719,7 @@ lay_get_text_params:
     or ecx, LFLAG_MONO
 .f_extra:
     mov r8d, [rbx + LCTX_TSTYLE]
-    and r8d, (TSTYLE_ITALIC | TSTYLE_UPPERCASE | TSTYLE_STRIKE | TSTYLE_SERIF)
+    and r8d, (TSTYLE_ITALIC | TSTYLE_UPPERCASE | TSTYLE_STRIKE | TSTYLE_SERIF | TSTYLE_FAMILY)
     or edx, r8d
     ret
 
@@ -2074,6 +2075,11 @@ lay_measure_intrinsic_w:
     jz .cm_nw
     or dword [rbx + LCTX_TSTYLE], TSTYLE_UPPERCASE
 .cm_nw:
+    mov edi, [r13 + CE_FONT_HASH]
+    call css_font_face_id
+    shl eax, 8
+    and dword [rbx + LCTX_TSTYLE], ~TSTYLE_FAMILY
+    or [rbx + LCTX_TSTYLE], eax
     test dword [r13 + CE_POS_MASK], CEPM_SERIF
     jz .cm_clr_serif
     or dword [rbx + LCTX_TSTYLE], TSTYLE_SERIF
@@ -8063,6 +8069,11 @@ lay_walk_node:
     mov r8, [rsp + 144]
     test r8, r8
     jz .st_link_pre
+    mov edi, [r8 + CE_FONT_HASH]
+    call css_font_face_id
+    shl eax, 8
+    and dword [rbx + LCTX_TSTYLE], ~TSTYLE_FAMILY
+    or [rbx + LCTX_TSTYLE], eax
     test dword [r8 + CE_POS_MASK], CEPM_SERIF
     jz .st_clr_serif
     or dword [rbx + LCTX_TSTYLE], TSTYLE_SERIF
