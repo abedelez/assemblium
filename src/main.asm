@@ -4496,6 +4496,9 @@ browser_submit_form:
 .do_get:
     test r14d, r14d
     jz .nav_get
+    ; no room for '?' + query: the clamp below would underflow, so send the action alone
+    cmp r15, URL_MAX_LEN - 2
+    ja .nav_get
     mov byte [rsp + 2048 + r15], '?'
     inc r15
     mov rcx, URL_MAX_LEN - 1
