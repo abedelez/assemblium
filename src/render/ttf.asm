@@ -167,6 +167,18 @@ ttf_arabic_forms:
     dw 0xFEEF, 0xFEF0, 0x0000, 0x0000   ; 0x0649 ALEF MAKSURA (R)
     dw 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4   ; 0x064A YEH (D)
 
+; Persian letters outside U+0621..U+064A (Presentation Forms-A).
+; Same entry layout: dw isolated, final, initial, medial.
+; The index in this table is the index returned by _ttf_persian_index.
+align 2
+ttf_persian_forms:
+    dw 0xFB56, 0xFB57, 0xFB58, 0xFB59   ; 0 0x067E PEH (D)
+    dw 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D   ; 1 0x0686 TCHEH (D)
+    dw 0xFB8A, 0xFB8B, 0x0000, 0x0000   ; 2 0x0698 JEH (R)
+    dw 0xFB8E, 0xFB8F, 0xFB90, 0xFB91   ; 3 0x06A9 KEHEH (D)
+    dw 0xFB92, 0xFB93, 0xFB94, 0xFB95   ; 4 0x06AF GAF (D)
+    dw 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF   ; 5 0x06CC FARSI YEH (D)
+
 section .bss
 align 8
 g_ttf_active:       resd 1
@@ -2607,6 +2619,33 @@ _ttf_has_bidi_bytes:
     ret
 
 ; ============================================================================
+; Internal: _ttf_persian_index(edi=cp) -> eax (index in ttf_persian_forms, or -1)
+; Persian letters that are not in U+0621..U+064A. Changes only eax.
+; ============================================================================
+_ttf_persian_index:
+    mov eax, 0
+    cmp edi, 0x067E
+    je .ret
+    mov eax, 1
+    cmp edi, 0x0686
+    je .ret
+    mov eax, 2
+    cmp edi, 0x0698
+    je .ret
+    mov eax, 3
+    cmp edi, 0x06A9
+    je .ret
+    mov eax, 4
+    cmp edi, 0x06AF
+    je .ret
+    mov eax, 5
+    cmp edi, 0x06CC
+    je .ret
+    mov eax, -1
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: _ttf_ar_join_class(edi=cp) -> eax
 ;   0 = non-joining, 1 = right-joining, 2 = dual-joining, 3 = transparent mark
 ; ============================================================================
@@ -2619,9 +2658,9 @@ _ttf_ar_join_class:
     je .trans
 .chk_letter:
     cmp edi, 0x0621
-    jb .none
+    jb .chk_persian
     cmp edi, 0x064A
-    ja .none
+    ja .chk_persian
     sub edi, 0x0621
     lea r8, [rel ttf_arabic_forms]
     cmp word [r8 + rdi * 8 + 4], 0
@@ -2631,6 +2670,16 @@ _ttf_ar_join_class:
 .none:
     xor eax, eax
     ret
+.chk_persian:
+    call _ttf_persian_index     ; edi = cp (unchanged on this path)
+    test eax, eax
+    js .none
+    lea r8, [rel ttf_persian_forms]
+    cmp word [r8 + rax * 8 + 4], 0
+    jne .dual
+    cmp word [r8 + rax * 8 + 2], 0
+    jne .right
+    jmp .none
 .right:
     mov eax, 1
     ret
@@ -2743,7 +2792,9 @@ _ttf_mirror_bracket:
 ; -> eax = num_cps
 ; Pure-ASM Unicode BiDi + Arabic Contextual Shaper:
 ; - Fast path when all bytes < 0xD6 (ASCII/Latin/European: decode only, 0 BiDi)
-; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B)
+; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B;
+;   Persian PEH/TCHEH/JEH/KEHEH/GAF/FARSI YEH -> Presentation Forms-A)
+; - ZWNJ (U+200C) breaks joining and is removed; Persian digits stay LTR
 ; - 4 Lam+Alef ligatures (U+0644 + U+0622/0623/0625/0627 -> U+FEF5..U+FEFC)
 ; - Visual reversal of contiguous RTL runs (Arabic/Hebrew + sandwiched neutrals)
 ; ============================================================================
@@ -2809,6 +2860,14 @@ ttf_shape_bidi:
     jge .ar_done
     mov eax, [r14 + r12 * 4]    ; cp
 
+    ; ZWNJ (U+200C): ends joining and is not drawn
+    cmp eax, 0x200C
+    jne .ar_chk_trans
+    xor ebx, ebx
+    inc r12d
+    jmp .ar_loop
+
+.ar_chk_trans:
     ; Transparent diacritics (U+064B..U+065F, U+0670) preserve prev_joins_left
     cmp eax, 0x064B
     jb .ar_chk_lam
@@ -2855,15 +2914,30 @@ ttf_shape_bidi:
 
 .ar_chk_range:
     cmp eax, 0x0621
-    jb .ar_passthrough
+    jb .ar_chk_persian
     cmp eax, 0x064A
-    ja .ar_passthrough
+    ja .ar_chk_persian
 
     ; Lookup Presentation Forms-B entry for (cp - 0x0621)
     mov ecx, eax
     sub ecx, 0x0621
     lea r8, [rel ttf_arabic_forms]
     lea r8, [r8 + rcx * 8]
+    jmp .ar_have_entry
+
+.ar_chk_persian:
+    ; Persian letters: PEH, TCHEH, JEH, KEHEH, GAF, FARSI YEH
+    mov edi, eax
+    call _ttf_persian_index
+    test eax, eax
+    jns .ar_persian_hit
+    mov eax, edi
+    jmp .ar_passthrough
+.ar_persian_hit:
+    lea r8, [rel ttf_persian_forms]
+    lea r8, [r8 + rax * 8]
+
+.ar_have_entry:
     movzx r9d, word [r8]        ; isolated
     test r9d, r9d
     jz .ar_passthrough          ; unused slot 0x063B..0x063F
@@ -2997,6 +3071,43 @@ ttf_shape_bidi:
     call _ttf_mirror_bracket
     mov [r14 + rcx * 4], eax
 .rev_done:
+    ; Numbers stay left-to-right: reverse each run of U+06F0..U+06F9 back
+    mov ecx, r12d
+.dg_scan:
+    cmp ecx, r13d
+    jg .dg_done
+    mov eax, [r14 + rcx * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_next
+    mov edx, ecx                ; start of the digit run
+.dg_ext:
+    lea r9d, [rcx + 1]
+    cmp r9d, r13d
+    jg .dg_rev
+    mov eax, [r14 + r9 * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_rev
+    mov ecx, r9d
+    jmp .dg_ext
+.dg_rev:
+    mov r8d, ecx                ; end
+    mov r10d, edx               ; start
+.dg_swap:
+    cmp r10d, r8d
+    jge .dg_next
+    mov eax, [r14 + r10 * 4]
+    mov r11d, [r14 + r8 * 4]
+    mov [r14 + r10 * 4], r11d
+    mov [r14 + r8 * 4], eax
+    inc r10d
+    dec r8d
+    jmp .dg_swap
+.dg_next:
+    inc ecx
+    jmp .dg_scan
+.dg_done:
     lea r12d, [r13d + 1]
     jmp .bidi_loop
 
