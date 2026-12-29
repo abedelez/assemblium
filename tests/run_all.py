@@ -77,7 +77,7 @@ def test_crypto_vectors():
             "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
             "build/rel/render/webgl.o", "build/rel/render/webgpu.o", "build/rel/render/pdf.o", "build/rel/render/pdf_view.o",
             "build/rel/render/layout.o", "build/rel/render/a11y.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
-            "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
+            "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o", "build/rel/form.o",
             "--gc-sections",
         ],
         check=True,
