@@ -836,6 +836,37 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def _same(a, b, what):
+    assert a.size == b.size and a.tobytes() == b.tobytes(), f"{what}: images differ"
+
+
+def test_abs_bottom_and_logical_inset():
+    # An absolute box anchored with bottom/right (or inset-block-end/inset-inline-end) must sit with its
+    # bottom edge `bottom` px above the container bottom; the same box placed with top/left is the reference.
+    def page(style):
+        return ("<!DOCTYPE html><body style='margin:0'><div style='position:relative;width:200px;height:100px;background:#ddd'>"
+                f"<div style='position:absolute;width:30px;height:15px;background:#c33;{style}'></div></div>")
+    ref = _shot_html(page("top:75px;left:150px"), 300, 150)
+    assert ref.getpixel((160, 80)) == (204, 51, 51), "reference box not drawn"
+    _same(ref, _shot_html(page("bottom:10px;right:20px"), 300, 150), "bottom/right")
+    _same(ref, _shot_html(page("inset-block-end:10px;inset-inline-end:20px"), 300, 150), "inset-block-end/inset-inline-end")
+    _same(_shot_html(page("top:5px;left:7px"), 300, 150),
+          _shot_html(page("inset-block-start:5px;inset-inline-start:7px"), 300, 150), "inset-block-start/inset-inline-start")
+    print("[PASS] layout: absolute bottom/right and logical insets")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -874,4 +905,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_abs_bottom_and_logical_inset()
     print("=== ALL TESTS PASSED ===")
