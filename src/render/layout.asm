@@ -186,6 +186,7 @@ adam7_dx:           dd 8, 8, 4, 4, 2, 2, 1
 adam7_dy:           dd 8, 8, 8, 4, 4, 2, 2
 str_type:           db "type"
 str_hidden:         db "hidden"
+str_checked:        db "checked"
 str_checkbox:       db "checkbox"
 str_radio:          db "radio"
 str_submit:         db "submit"
@@ -9955,6 +9956,41 @@ lay_walk_node:
     mov dword [rax + LITEM_H], 13
     mov dword [rax + LITEM_FG], COL_BORDER_LIGHT
     mov [rax + LITEM_NODE_IDX], r12d
+    ; hit rect, so a mouse click reaches the checkbox/radio (it had none)
+    mov edi, HKIND_INPUT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, 3
+    mov ecx, 13
+    mov r8d, 13
+    mov r9d, r12d
+    call lay_add_hit
+    ; checked state: filled inner mark (the GUI had no visible checked state)
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_checked]
+    mov ecx, 7
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .icb_adv
+    call lay_alloc_item
+    test rax, rax
+    jz .icb_adv
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    add esi, 3
+    add edx, 6
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov dword [rax + LITEM_W], 7
+    mov dword [rax + LITEM_H], 7
+    mov dword [rax + LITEM_BG], COL_LINK_BLUE
+    mov dword [rax + LITEM_FLAGS], (2 << 8) | LFLAG_ROUNDED
+    mov [rax + LITEM_NODE_IDX], r12d
+.icb_adv:
     add dword [rbx + LCTX_CUR_X], 18
     mov eax, [rbx + LCTX_CUR_X]
     cmp eax, [rbx + LCTX_LINE_MAX_X]

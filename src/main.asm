@@ -24,7 +24,7 @@ extern http_fetch, http_fetch_batch_same_origin, http_fetch_parallel, http_respo
 extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_headers
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
-extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
+extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector, dom_toggle_checked
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern g_click_prevented
@@ -256,6 +256,10 @@ str_img_png:    db "image/png"
 str_img_jpeg:   db "image/jpeg"
 str_max_width:  db "max-width"
 str_submit:     db "submit"
+str_checkbox:   db "checkbox"
+str_radio:      db "radio"
+str_button:     db "button"
+str_reset:      db "reset"
 str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
@@ -4907,6 +4911,47 @@ gui_handle_event:
     mov dword [r12 + BS_URL_FOCUSED], 0
     mov [r12 + BS_FOCUSED_NODE], r13d
     mov dword [r12 + BS_NEEDS_REPAINT], 1
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_checkbox]
+    mov ecx, 8
+    call gui_type_is
+    test eax, eax
+    jnz .click_check
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_radio]
+    mov ecx, 5
+    call gui_type_is
+    test eax, eax
+    jz .cont
+.click_check:
+    ; checkbox/radio: click event first; the toggle is the default action
+    mov dword [r12 + BS_FOCUSED_NODE], -1
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    call js_trigger_click
+    test rax, rax
+    jz .chk_toggle
+    cmp dword [rel g_click_prevented], 0
+    jne .chk_after
+.chk_toggle:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    call dom_toggle_checked
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 1
+.chk_after:
+    lea rdi, [r12 + BS_DOC]
+    call js_vm_get_jit_used
+    mov [r12 + BS_JIT_USED], eax
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .cont
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
 .click_button:
@@ -4930,8 +4975,24 @@ gui_handle_event:
     call gui_update_title
 .btn_repaint:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
 .try_form_submit:
+    cmp dword [rel g_click_prevented], 0    ; preventDefault: no submit
+    jne .cont
+    ; type=button and type=reset do not submit
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_button]
+    mov ecx, 6
+    call gui_type_is
+    test eax, eax
+    jnz .cont
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_reset]
+    mov ecx, 5
+    call gui_type_is
+    test eax, eax
+    jnz .cont
     mov rdi, r12
     mov esi, r13d
     call browser_submit_form
@@ -5333,6 +5394,33 @@ gui_handle_event:
     ret
 .quit:
     mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_type_is(rdi=doc, esi=node, rdx=literal, ecx=len) -> eax=1 if the type attribute equals it (ignoring case)
+gui_type_is:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 16
+    mov rbx, rdx
+    mov r12d, ecx
+    lea rdx, [rel attr_type]
+    mov ecx, 4
+    mov r8, rsp
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .gti_out
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, rbx
+    mov ecx, r12d
+    call str_eq_ci
+.gti_out:
+    add rsp, 16
     pop r13
     pop r12
     pop rbx
