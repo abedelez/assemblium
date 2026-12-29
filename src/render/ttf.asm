@@ -181,9 +181,15 @@ ttf_persian_forms:
     dw 0xFB92, 0xFB93, 0xFB94, 0xFB95   ; 4 0x06AF GAF (D)
     dw 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF   ; 5 0x06CC FARSI YEH (D)
 
+align 2
+ttf_persian_base: dw 0x067E, 0x0686, 0x0698, 0x06A9, 0x06AF, 0x06CC
+
 section .bss
 align 8
 g_ttf_active:       resd 1
+g_gs_end:           resq 1
+g_gs_list:          resq 1
+g_gs_nglyphs:       resd 1
 g_ttf_base_rtl:     resb 1          ; 1 = paragraph base direction is RTL (set by layout while drawing a text item)
 g_ttf_units_per_em: resd 1
 g_ttf_loca_fmt:     resd 1
@@ -2528,6 +2534,453 @@ _ttf_rasterize_slot:
     ret
 
 ; ============================================================================
+; GSUB support for Arabic-script joined forms in fonts that have no
+; presentation-form code points (Arabic Presentation Forms-A/B) in the cmap.
+; Only single substitution lookups (type 1, or type 7 wrapping type 1) of
+; the features init, medi and fina are used. Every read is bounds-checked
+; against g_gs_end (end of the font file).
+; ============================================================================
+
+; _gs_u16(rdi=ptr) -> eax = big-endian u16, or -1 if out of range. Clobbers rdx.
+_gs_u16:
+    lea rdx, [rdi + 2]
+    cmp rdx, [rel g_gs_end]
+    ja .bad
+    movzx eax, word [rdi]
+    rol ax, 8
+    ret
+.bad:
+    mov eax, -1
+    ret
+
+; _gs_cov(rdi=coverage table, esi=glyph) -> eax = coverage index, or -1
+_gs_cov:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; format
+    lea rdi, [rbx + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    mov r14d, eax                   ; count
+    xor ecx, ecx
+    mov esi, r12d
+    cmp r13d, 1
+    je .f1
+    cmp r13d, 2
+    jne .none
+.f2:                                ; ranges: start, end, startCoverageIndex
+    cmp ecx, r14d
+    jae .none
+    lea eax, [ecx + ecx * 2]
+    lea rdi, [rbx + 4 + rax * 2]
+    push rcx
+    call _gs_u16
+    mov r8d, eax                    ; start
+    add rdi, 2
+    call _gs_u16
+    mov r9d, eax                    ; end
+    add rdi, 2
+    call _gs_u16
+    pop rcx
+    cmp r8d, 0xFFFF
+    ja .none
+    cmp r9d, 0xFFFF
+    ja .none
+    cmp eax, 0xFFFF
+    ja .none
+    cmp r12d, r8d
+    jb .f2_next
+    cmp r12d, r9d
+    ja .f2_next
+    add eax, r12d
+    sub eax, r8d
+    jmp .out
+.f2_next:
+    inc ecx
+    jmp .f2
+.f1:                                ; glyph array
+    cmp ecx, r14d
+    jae .none
+    lea rdi, [rbx + 4 + rcx * 2]
+    push rcx
+    call _gs_u16
+    pop rcx
+    cmp eax, r12d
+    je .hit1
+    inc ecx
+    jmp .f1
+.hit1:
+    mov eax, ecx
+    jmp .out
+.none:
+    mov eax, -1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _gs_subst(rdi=single substitution subtable, esi=glyph) -> eax = new glyph, or 0
+_gs_subst:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; format
+    lea rdi, [rbx + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    lea rdi, [rbx + rax]
+    mov esi, r12d
+    call _gs_cov
+    test eax, eax
+    js .none
+    mov r14d, eax                   ; coverage index
+    lea rdi, [rbx + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    cmp r13d, 1
+    je .fmt1
+    cmp r13d, 2
+    jne .none
+    cmp r14d, eax                   ; index >= glyphCount
+    jae .none
+    lea rdi, [rbx + 6 + r14 * 2]
+    call _gs_u16
+    jmp .check
+.fmt1:
+    movsx eax, ax                   ; deltaGlyphID is signed
+    add eax, r12d
+    and eax, 0xFFFF
+.check:
+    cmp eax, 0xFFFF
+    ja .none
+    cmp eax, [rel g_gs_nglyphs]
+    jae .none
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _gs_lookup(rdi=lookup table, esi=glyph) -> eax = new glyph, or 0
+_gs_lookup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; lookup type
+    cmp r13d, 1
+    je .type_ok
+    cmp r13d, 7
+    jne .none
+.type_ok:
+    lea rdi, [rbx + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    mov r14d, eax                   ; subtable count
+    xor r15d, r15d
+.sub_lp:
+    cmp r15d, r14d
+    jae .none
+    lea rdi, [rbx + 6 + r15 * 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    lea rbp, [rbx + rax]            ; subtable
+    cmp r13d, 7
+    jne .go
+    lea rdi, [rbp + 2]              ; extension: type must be 1
+    call _gs_u16
+    cmp eax, 1
+    jne .next
+    lea rdi, [rbp + 4]              ; 32-bit offset
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .next
+    shl eax, 16
+    mov ecx, eax
+    lea rdi, [rbp + 6]
+    push rcx
+    call _gs_u16
+    pop rcx
+    cmp eax, 0xFFFF
+    ja .next
+    or eax, ecx
+    add rbp, rax
+.go:
+    mov rdi, rbp
+    mov esi, r12d
+    call _gs_subst
+    test eax, eax
+    jnz .out
+.next:
+    inc r15d
+    jmp .sub_lp
+.none:
+    xor eax, eax
+.out:
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _ttf_gsub_single(rdi=font, esi=glyph, edx=feature tag as a little-endian dword)
+;   -> eax = substituted glyph; 0 = the font has the feature but no substitution
+;      for this glyph; -1 = no GSUB table or the feature is not in the font.
+; The script and language lists are not used: the first match of any script wins.
+_ttf_gsub_single:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 24                     ; [rsp] lookup index j, [rsp+8] count, [rsp+16] feature seen
+    mov qword [rsp + 16], 0
+    mov r14d, esi
+    mov ebp, edx
+    mov r12, [rdi + TF_DATA]
+    test r12, r12
+    jz .absent
+    mov rax, [rdi + TF_SIZE_BYTES]
+    cmp rax, 64
+    jb .absent
+    add rax, r12
+    mov [rel g_gs_end], rax
+    mov eax, [rdi + TF_NUM_GLYPHS]
+    mov [rel g_gs_nglyphs], eax
+    lea rdi, [r12 + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    mov r13d, eax                   ; numTables
+    xor ebx, ebx
+.dir_lp:
+    cmp ebx, r13d
+    jae .absent
+    mov eax, ebx
+    shl eax, 4
+    lea r15, [r12 + rax + 12]       ; table record
+    lea rdi, [r15 + 14]
+    call _gs_u16                    ; makes sure the whole record is in the file
+    cmp eax, 0xFFFF
+    ja .absent
+    cmp dword [r15], 0x42555347     ; 'GSUB'
+    je .got_gsub
+    inc ebx
+    jmp .dir_lp
+.got_gsub:
+    mov eax, [r15 + 8]
+    bswap eax
+    mov ecx, [r15 + 12]
+    bswap ecx
+    cmp ecx, 10
+    jb .absent
+    lea r15, [r12 + rax]            ; GSUB table
+    lea rdi, [r15 + 6]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    lea rbx, [r15 + rax]            ; FeatureList
+    lea rdi, [r15 + 8]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    add r15, rax                    ; LookupList
+    mov [rel g_gs_list], r15
+    mov rdi, rbx
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    mov r13d, eax                   ; feature count
+    xor r12d, r12d                  ; feature index
+.feat_lp:
+    cmp r12d, r13d
+    jae .done
+    lea eax, [r12 + r12 * 2]
+    lea rdi, [rbx + rax * 2 + 2 + 4]
+    call _gs_u16                    ; feature offset (also checks the record)
+    cmp eax, 0xFFFF
+    ja .done
+    cmp dword [rdi - 4], ebp        ; tag
+    jne .feat_next
+    mov qword [rsp + 16], 1
+    lea r15, [rbx + rax]            ; Feature table
+    lea rdi, [r15 + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .feat_next
+    mov [rsp + 8], rax              ; lookup count
+    mov qword [rsp], 0
+.lk_lp:
+    mov rax, [rsp]
+    cmp rax, [rsp + 8]
+    jae .feat_next
+    lea rdi, [r15 + 4 + rax * 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .feat_next
+    mov r8d, eax                    ; lookup index
+    mov rdi, [rel g_gs_list]
+    push r8
+    call _gs_u16                    ; lookupCount
+    pop r8
+    cmp eax, 0xFFFF
+    ja .feat_next
+    cmp r8d, eax
+    jae .lk_next
+    mov rdi, [rel g_gs_list]
+    lea rdi, [rdi + r8 * 2 + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .lk_next
+    mov rdi, [rel g_gs_list]
+    add rdi, rax
+    mov esi, r14d
+    call _gs_lookup
+    test eax, eax
+    jnz .out
+.lk_next:
+    inc qword [rsp]
+    jmp .lk_lp
+.feat_next:
+    inc r12d
+    jmp .feat_lp
+.done:
+    xor eax, eax
+    cmp qword [rsp + 16], 0
+    jne .out
+.absent:
+    mov eax, -1
+.out:
+    add rsp, 24
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _ttf_arabic_gsub_glyph(rdi=font, esi=codepoint) -> eax = glyph id, or 0
+; For a presentation-form code point (U+FB50..U+FDFF, U+FE70..U+FEFF) that the
+; font does not have: finds the base letter and the joining form from the
+; shaping tables, takes the glyph of the base letter from the cmap and applies
+; the GSUB feature of that form (fina, init, medi). Isolated form: base glyph.
+; The lam-alef ligatures (U+FEF5..U+FEFC) are not handled: returns 0.
+_ttf_arabic_gsub_glyph:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi
+    xor eax, eax
+    cmp esi, 0xFB50
+    jb .out
+    cmp esi, 0xFDFF
+    jbe .range_ok
+    cmp esi, 0xFE70
+    jb .out
+    cmp esi, 0xFEFF
+    ja .out
+.range_ok:
+    lea r8, [rel ttf_arabic_forms]  ; 42 entries x 4 forms
+    xor ecx, ecx
+.scan_ar:
+    cmp ecx, 42 * 4
+    jae .try_persian
+    cmp word [r8 + rcx * 2], r12w
+    je .found_ar
+    inc ecx
+    jmp .scan_ar
+.found_ar:
+    mov r13d, ecx
+    shr r13d, 2
+    add r13d, 0x0621                ; base letter
+    and ecx, 3                      ; form: 0 iso, 1 fina, 2 init, 3 medi
+    jmp .have_form
+.try_persian:
+    lea r8, [rel ttf_persian_forms] ; 6 entries x 4 forms
+    xor ecx, ecx
+.scan_fa:
+    cmp ecx, 6 * 4
+    jae .none
+    cmp word [r8 + rcx * 2], r12w
+    je .found_fa
+    inc ecx
+    jmp .scan_fa
+.found_fa:
+    mov eax, ecx
+    shr eax, 2
+    lea r8, [rel ttf_persian_base]
+    movzx r13d, word [r8 + rax * 2]
+    and ecx, 3
+.have_form:
+    mov r15d, ecx
+    mov rdi, rbx
+    mov esi, r13d
+    call _ttf_find_glyph_in_font
+    test eax, eax
+    jz .none
+    test r15d, r15d
+    jz .out                         ; isolated: the base glyph
+    mov r14d, eax
+    mov edx, 0x616E6966             ; 'fina'
+    cmp r15d, 1
+    je .tag_ok
+    mov edx, 0x74696E69             ; 'init'
+    cmp r15d, 2
+    je .tag_ok
+    mov edx, 0x6964656D             ; 'medi'
+.tag_ok:
+    mov rdi, rbx
+    mov esi, r14d
+    call _ttf_gsub_single
+    cmp eax, -1
+    je .none                        ; the font has no such feature: use the next font
+    test eax, eax
+    jnz .out
+    mov eax, r14d                   ; feature present, glyph not changed by it
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: _ttf_get_glyph_slot(edi=codepoint, esi=px_size) -> rax=slot_ptr
 ; Looks up (cp, px_size, style_flags) in hash cache; rasterizes on miss.
 ; Uses style-preferred font search order (Mono / Bold / Regular + Fallbacks).
@@ -2612,7 +3065,16 @@ _ttf_get_glyph_slot:
     add rsp, 8
     pop rdi
     test eax, eax
+    jnz .web_got
+    push rdi                    ; no cmap entry: try GSUB joined forms (Arabic script)
+    sub rsp, 8
+    mov esi, r12d
+    call _ttf_arabic_gsub_glyph
+    add rsp, 8
+    pop rdi
+    test eax, eax
     jz .web_next
+.web_got:
     lea rcx, [rel g_ttf_web_bold]
     movzx edx, byte [rcx + r15]
     mov ecx, [rel g_ttf_style]

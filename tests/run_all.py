@@ -1059,6 +1059,93 @@ def test_font_face_family():
     print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
 
 
+def test_font_gsub_arabic_forms():
+    """Arabic-script letters of a web font that has no presentation-form code points.
+
+    Two fonts are built from Noto Naskh Arabic with glyphs 1.4 times wider, so that they
+    differ from the fallback fonts: one has the joined forms in the cmap (U+FExx), the other
+    only has them through the GSUB features init, medi and fina. Both must draw the same.
+    Needs fontTools; the test is skipped without it.
+    """
+    try:
+        import unicodedata
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+        from fontTools.pens.transformPen import TransformPen
+        from fontTools.pens.ttGlyphPen import TTGlyphPen
+        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    except ImportError:
+        print("[SKIP] font GSUB Arabic forms: fontTools is not installed")
+        return
+    src = "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf"
+    if not os.path.exists(src):
+        print("[SKIP] font GSUB Arabic forms: Noto Naskh Arabic is not installed")
+        return
+    forms = {}  # presentation-form code point -> (base code point, feature)
+    tags = {"<initial>": "init", "<medial>": "medi", "<final>": "fina"}
+    for cp in list(range(0xFB50, 0xFE00)) + list(range(0xFE70, 0xFF00)):
+        dec = unicodedata.decomposition(chr(cp)).split()
+        if len(dec) == 2 and dec[0] in tags:
+            forms[cp] = (int(dec[1], 16), tags[dec[0]])
+    keep = set(range(0x0621, 0x064B)) | {0x20, 0x67E, 0x686, 0x698, 0x6A9, 0x6AF, 0x6CC} | set(forms)
+
+    def build(with_forms):
+        opts = subset.Options()
+        opts.layout_features = []
+        opts.notdef_outline = True
+        f = TTFont(src)
+        sub = subset.Subsetter(opts)
+        sub.populate(unicodes=keep)
+        sub.subset(f)
+        gs, order = f.getGlyphSet(), f.getGlyphOrder()
+        glyf, hmtx = f["glyf"], f["hmtx"]
+        for name in order:  # 1.4 times wider
+            pen = TTGlyphPen(gs)
+            gs[name].draw(TransformPen(pen, (1.4, 0, 0, 1, 0, 0)))
+            glyf[name] = pen.glyph()
+            hmtx[name] = (int(hmtx[name][0] * 1.4), 0)
+        cmap = f.getBestCmap()
+        lines = []
+        for feat in ("init", "medi", "fina"):
+            subs = ["sub %s by %s;" % (cmap[b], cmap[c]) for c, (b, t) in sorted(forms.items())
+                    if t == feat and c in cmap and b in cmap]
+            lines.append("feature %s { %s } %s;" % (feat, " ".join(subs), feat))
+        for t in f["cmap"].tables:
+            for c in list(t.cmap):
+                if c in forms and not with_forms:
+                    del t.cmap[c]
+        if not with_forms:
+            addOpenTypeFeaturesFromString(f, "languagesystem DFLT dflt; languagesystem arab dflt; " + " ".join(lines))
+        else:
+            assert any(c in forms for c in cmap), "no presentation forms in the reference font"
+        return f
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;font-size:30px;background:#fff}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "160", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    text = "\u0633\u0627\u06cc\u062a \u067e\u0646\u062c\u0631\u0647 \u0628\u0632\u0631\u06af \u0645\u06a9\u0627\u0646"
+    with tempfile.TemporaryDirectory() as td:
+        for tag, wf in (("Ref", True), ("Gs", False)):
+            build(wf).save(os.path.join(td, tag + ".ttf"))
+        css = "".join('@font-face{font-family:%s;src:url(file://%s/%s.ttf) format("truetype")}.%s{font-family:%s}'
+                      % (t, td, t, t.lower(), t) for t in ("Ref", "Gs"))
+        base = shot(td, "base", css, f"<p>{text}</p>")
+        ref = shot(td, "ref", css, f'<p class="ref">{text}</p>')
+        gs = shot(td, "gs", css, f'<p class="gs">{text}</p>')
+        assert ref != base, "the reference web font was not used"
+        assert gs != base, "the GSUB web font was not used for Arabic letters"
+        assert gs == ref, "GSUB joined forms differ from the cmap presentation forms"
+    print("[PASS] web font without presentation forms: Arabic-script letters use GSUB init/medi/fina")
+
+
 def test_font_shorthand_family():
     """The font shorthand sets the web font family like font-family does.
 
@@ -1114,6 +1201,7 @@ if __name__ == "__main__":
     test_svg_css_paint()
     test_font_face_family()
     test_font_shorthand_family()
+    test_font_gsub_arabic_forms()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
