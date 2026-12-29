@@ -940,6 +940,54 @@ def test_rtl_direction():
     print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid, start/end/left/right, inheritance, inline order)")
 
 
+def test_implied_html_head_body():
+    """Missing <html>, <head> and <body> tags are implied; each page must match its explicit twin."""
+    st = "<style>body{background:#fcc;font-size:24px}</style>"
+    meta = '<meta charset="utf-8">'
+    js = ('<script>document.body.appendChild(document.createTextNode(" H:" + document.head.tagName + '
+          '" N:" + document.head.children.length + " P:" + document.body.parentNode.tagName));</script>')
+    full = lambda head, body, attrs="": (f"<!doctype html><html><head>{head}</head><body{attrs}>{body}</body></html>")
+    cases = [
+        ("nothing", f"<!doctype html>{meta}{st}<p>implicit body</p>", full(meta + st, "<p>implicit body</p>")),
+        ("no html", f"<!doctype html><head>{meta}{st}</head><body><p>implicit body</p></body>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("no head", f"<!doctype html><html>{meta}{st}<body><p>implicit body</p></body></html>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("no body", f"<!doctype html><html><head>{meta}{st}</head><p>implicit body</p></html>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("text before body", f"<!doctype html><html><head>{meta}{st}</head>\nhello <b>x</b><p>two</p></html>",
+         full(meta + st, "hello <b>x</b><p>two</p>")),
+        ("comments", f"<!doctype html><!-- a -->{meta}<!-- b -->{st}<!-- c --><p>implicit body</p>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("late body attributes", f'<!doctype html>{meta}{st}<p>x</p><body style="color:#00f">',
+         full(meta + st, "<p>x</p>", ' style="color:#00f"')),
+        ("scripts in head", f"<!doctype html>{meta}{st}<title>t</title><script>var q = 1;</script><p>x</p>{js}",
+         full(meta + st + "<title>t</title><script>var q = 1;</script>", "<p>x</p>" + js)),
+        ("head element after </head>", f"<!doctype html><html><head></head>{meta}{st}<p>x</p></html>",
+         full(meta + st, "<p>x</p>")),
+        ("content after </html>", f"<!doctype html><html><head>{meta}{st}</head><body><p>a</p></body></html><p>b</p>",
+         full(meta + st, "<p>a</p><p>b</p>")),
+    ]
+
+    def shot(td, name, html):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write(html)
+        r = run_cmd([BIN, "--headless", "--width", "480", "--height", "160", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, implied, explicit) in enumerate(cases):
+            assert shot(td, f"i{i}", implied) == shot(td, f"e{i}", explicit), f"implied elements differ from explicit page: {name}"
+        # Not vacuous: the body rule must change the picture.
+        plain = shot(td, "p", f"<!doctype html>{meta}<p>implicit body</p>")
+        assert plain != shot(td, "q", f"<!doctype html>{meta}{st}<p>implicit body</p>"), "body rule has no effect"
+    print(f"[PASS] Implied html/head/body: {len(cases)} cases match their explicit twins")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -951,6 +999,7 @@ if __name__ == "__main__":
     test_ttf_svg_gif_grid_find()
     test_persian_shaping()
     test_rtl_direction()
+    test_implied_html_head_body()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
