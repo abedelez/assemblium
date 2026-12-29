@@ -182,6 +182,7 @@ ttf_persian_forms:
 section .bss
 align 8
 g_ttf_active:       resd 1
+g_ttf_base_rtl:     resb 1          ; 1 = paragraph base direction is RTL (set by layout while drawing a text item)
 g_ttf_units_per_em: resd 1
 g_ttf_loca_fmt:     resd 1
 g_ttf_num_glyphs:   resd 1
@@ -230,7 +231,7 @@ section .text
 global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
-global ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
+global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
 global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
 
@@ -2788,6 +2789,78 @@ _ttf_mirror_bracket:
     ret
 
 ; ============================================================================
+; Internal: _ttf_rev_range(rsi=cps, ecx=lo, edx=hi)
+; Reverses cps[lo..hi] in place and mirrors paired brackets. Clobbers eax, edi, ecx, edx, r8d.
+; ============================================================================
+_ttf_rev_range:
+.lp:
+    cmp ecx, edx
+    jge .mid
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov r8d, eax
+    mov edi, [rsi + rdx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+    mov [rsi + rdx * 4], r8d
+    inc ecx
+    dec edx
+    jmp .lp
+.mid:
+    jne .ret
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+.ret:
+    ret
+
+; ============================================================================
+; Internal: _ttf_bidi_class(edi=cp) -> eax: 0 neutral, 1 strong LTR (letter), 2 number, 3 strong RTL
+; Numbers: ASCII digits, U+0660..U+0669 and U+06F0..U+06F9.
+; ============================================================================
+_ttf_bidi_class:
+    mov eax, edi
+    sub eax, 0x30
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x0660
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x06F0
+    cmp eax, 9
+    jbe .digit
+    cmp edi, 0x00AB
+    je .neutral
+    cmp edi, 0x00BB
+    je .neutral
+    lea eax, [rdi - 0x2000]
+    cmp eax, 0x6F
+    jbe .neutral                ; general punctuation (dashes, quotes, ZW chars)
+    push rdi
+    call _ttf_is_rtl
+    pop rdi
+    test eax, eax
+    jnz .rtl
+    push rdi
+    call _ttf_is_bidi_neutral
+    pop rdi
+    test eax, eax
+    jnz .neutral
+    mov eax, 1
+    ret
+.digit:
+    mov eax, 2
+    ret
+.rtl:
+    mov eax, 3
+    ret
+.neutral:
+    xor eax, eax
+    ret
+
+; ============================================================================
 ; ttf_shape_bidi(rdi=src_utf8, rsi=src_len, rdx=out_codepoints_u32, ecx=max_cps)
 ; -> eax = num_cps
 ; Pure-ASM Unicode BiDi + Arabic Contextual Shaper:
@@ -3016,6 +3089,9 @@ ttf_shape_bidi:
 .ar_done:
     mov ebp, r13d               ; updated codepoint count
 
+    cmp byte [rel g_ttf_base_rtl], 0
+    jne .base_rtl
+
     ; Pass 3: Visual reversal of contiguous RTL runs
     xor r12d, r12d              ; i = 0
 .bidi_loop:
@@ -3114,6 +3190,90 @@ ttf_shape_bidi:
 .bidi_next:
     inc r12d
     jmp .bidi_loop
+
+    ; Pass 3 for an RTL base direction (UAX #9, paragraph level 1).
+    ; Step 1, in logical order: reverse each LTR run (letters, numbers) in place.
+    ;   A run starts at a letter (class L) or a number (class D). Next chars join it when
+    ;   they touch it, or when only neutrals lie between and the run so far ends in L
+    ;   (rules W7, N1). A number that follows only numbers joins over one "," "." ":" "/"
+    ;   (rule W4). An RTL char ends the run. Neutrals next to RTL text keep the base direction.
+    ; Step 2: reverse the whole text. Chars of a run are reversed twice, so they keep
+    ;   their reading order and only the run moves.
+.base_rtl:
+    test ebp, ebp
+    jle .done
+    xor r12d, r12d              ; i = 0
+.br_scan:
+    cmp r12d, ebp
+    jge .br_flip
+    mov edi, [r14 + r12 * 4]
+    call _ttf_bidi_class
+    cmp eax, 1
+    je .br_start_l
+    cmp eax, 2
+    je .br_start_d
+    inc r12d
+    jmp .br_scan
+.br_start_l:
+    mov r9d, 1                  ; state: run so far ends in L
+    jmp .br_run
+.br_start_d:
+    xor r9d, r9d                ; state: run so far is only numbers
+.br_run:
+    mov r13d, r12d              ; run_end = run_start
+    lea ebx, [r12d + 1]         ; j
+.br_ext:
+    cmp ebx, ebp
+    jge .br_rev
+    mov edi, [r14 + rbx * 4]
+    call _ttf_bidi_class
+    test eax, eax
+    jz .br_gap                  ; neutral: look further
+    cmp eax, 3
+    je .br_rev                  ; RTL char ends the run
+    lea ecx, [r13d + 1]
+    cmp ebx, ecx
+    je .br_merge                ; touches the run
+    test r9d, r9d
+    jnz .br_merge               ; L, neutrals, then L or number
+    cmp eax, 2
+    jne .br_rev
+    lea ecx, [r13d + 2]
+    cmp ebx, ecx
+    jne .br_rev
+    mov edi, [r14 + r13 * 4 + 4]    ; the one neutral between two numbers
+    cmp edi, ','
+    je .br_merge
+    cmp edi, '.'
+    je .br_merge
+    cmp edi, ':'
+    je .br_merge
+    cmp edi, '/'
+    jne .br_rev
+.br_merge:
+    cmp eax, 1
+    jne .br_m2
+    mov r9d, 1                  ; an L char makes the run end in L
+.br_m2:
+    mov r13d, ebx
+    inc ebx
+    jmp .br_ext
+.br_gap:
+    inc ebx
+    jmp .br_ext
+.br_rev:
+    mov rsi, r14
+    mov ecx, r12d
+    mov edx, r13d
+    call _ttf_rev_range
+    lea r12d, [r13d + 1]
+    jmp .br_scan
+.br_flip:
+    mov rsi, r14
+    xor ecx, ecx
+    lea edx, [rbp - 1]
+    call _ttf_rev_range
+    jmp .done
 
 .done:
     mov eax, ebp
