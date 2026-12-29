@@ -1181,6 +1181,52 @@ def test_font_face_unicode_range():
     print("[PASS] @font-face unicode-range (ranges, wildcard, overlap order, 26 faces loaded on demand)")
 
 
+def test_system_font_family():
+    """Installed TrueType fonts are found by family name, with weight and a family list.
+
+    Each check compares a page that names an installed family with a page that loads the same
+    font file as @font-face. Needs the DejaVu fonts (also used by the other font tests).
+    """
+    d = "file:///usr/share/fonts/truetype/dejavu/"
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;font-size:26px;background:#fff}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    text = "<p>Hamburgefonstiv 0123</p>"
+    ff = '@font-face{font-family:Fw;src:url(%s%s) format("truetype");font-weight:%s}'
+    with tempfile.TemporaryDirectory() as td:
+        default = shot(td, "default", "", text)
+        ref = shot(td, "ref", ff % (d, "DejaVuSansCondensed.ttf", "normal") + "p{font-family:Fw}", text)
+        assert ref != default, "reference page looks like the default font"
+        # 1. a family name, any case
+        for fam in ('"DejaVu Sans Condensed"', "dejavu   SANS  CONDENSED", "'DEJAVU sans condensed'"):
+            got = shot(td, "fam", "p{font-family:%s}" % fam, text)
+            assert got == ref, f"installed family {fam} not used"
+        # 2. a list: unknown names are skipped, the first installed family wins
+        got = shot(td, "list", 'p{font-family:Nope, "No Such Font", "DejaVu Sans Condensed", monospace}', text)
+        assert got == ref, "family list did not reach the installed family"
+        # 3. weight: the bold face of the family is used for bold text
+        bref = shot(td, "bref", ff % (d, "DejaVuSansCondensed-Bold.ttf", "bold") + "p{font-family:Fw;font-weight:bold}", text)
+        got = shot(td, "bold", 'p{font-family:"DejaVu Sans Condensed";font-weight:bold}', text)
+        assert bref != ref and got == bref, "bold face of the installed family not used"
+        # 4. condensed faces share the family name "DejaVu Sans" (nameID 16): the normal width wins
+        wref = shot(td, "wref", ff % (d, "DejaVuSans.ttf", "normal") + "p{font-family:Fw}", text)
+        got = shot(td, "width", 'p{font-family:"DejaVu Sans"}', text)
+        assert got == wref and wref != ref, "normal-width face not preferred"
+        # 5. a family name that is not installed changes nothing
+        got = shot(td, "none", "p{font-family:\"No Such Font\"}", text)
+        assert got == default, "unknown family changed the text"
+    print("[PASS] installed fonts by family name (case, list, weight, unknown)")
+
+
 def test_font_shorthand_family():
     """The font shorthand sets the web font family like font-family does.
 
@@ -1236,6 +1282,7 @@ if __name__ == "__main__":
     test_svg_css_paint()
     test_font_face_family()
     test_font_face_unicode_range()
+    test_system_font_family()
     test_font_shorthand_family()
     test_font_face_external_sheet()
     test_canonical_w3c_acid1_acid2()

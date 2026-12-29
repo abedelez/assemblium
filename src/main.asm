@@ -47,6 +47,7 @@ extern storage_init, sw_intercept_fetch
 extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
 extern ext_match_content_css, ext_match_content_js
 extern alsa_init, wasi_set_wad_path
+extern ttf_set_env
 extern ttf_init, ttf_is_active, ttf_set_load_slot, ttf_web_reset
 extern canvas_reset_all
 extern webgl_reset
@@ -404,6 +405,8 @@ assemblium_main:
     call sys_now_us
     mov [rel g_state + BS_BOOT_START_US], rax
     mov [rel g_envp], r14
+    mov rdi, r14
+    call ttf_set_env
 
     mov dword [rel g_opt_width], ASSEMBLIUM_DEFAULT_W
     mov dword [rel g_opt_height], ASSEMBLIUM_DEFAULT_H

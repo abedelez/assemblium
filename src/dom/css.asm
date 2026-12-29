@@ -9,6 +9,7 @@ extern dom_get_shadow_root, dom_get_shadow_host
 extern mem_alloc_pages, mem_free_pages
 extern arena_strdup, arena_alloc, arena_alloc_unaligned, mem_copy, mem_zero
 extern url_parse, url_resolve
+extern ttf_sys_family, ttf_stack_add, g_ttf_gen
 extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u64
 
 ; Reserved slot in DomDoc (bytes 152..255, after DOC_SHADOW_MAP_PTR/DOC_SHADOW_HOST_PTR)
@@ -64,6 +65,8 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_HAS_MASK       0x04000000
 %define CEPM_SERIF          0x08000000
 %define FF_MAX              32
+%define FSTK_MAX 128
+%define FSTK_STRIDE 256
 %define FFR_POOL            8192            ; unicode-range pairs (lo, hi) shared by all faces
 %define FF_STRIDE           256
 %define CEPM_BASIS_ZERO     0x10000000
@@ -123,6 +126,8 @@ g_ext_import_count: resd 1
 g_import_lens:      resd CSS_MAX_IMPORTS
 g_import_urls:      resb (CSS_MAX_IMPORTS * CSS_IMPORT_STRIDE)
 g_ff_count:         resd 1
+g_fstk_count:       resd 1
+g_fstk:             resb (FSTK_MAX * FSTK_STRIDE)   ; font-family values: hash, stack id, len, gen, text
 g_css_sheet_ok:    resd 1                      ; 1 = g_css_sheet_url holds the URL of the sheet being parsed
 g_css_sheet_url:   resb URL_SIZE
 alignb 8
@@ -867,7 +872,7 @@ section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
 global css_set_sheet_base
-global css_get_ext, css_font_face_range, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
+global css_intern_stack, css_get_ext, css_font_face_range, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
 
 ; ============================================================================
 ; css_set_viewport(edi=w, esi=h)
@@ -1043,7 +1048,124 @@ css_hash_family:
     ret
 
 ; ============================================================================
-; css_font_face_id(edi=family hash) -> eax = family id (1..8) of a loaded @font-face, 0 if none
+; css_intern_stack(rdi=ptr, rsi=len) -> eax = hash of a font-family value (the whole list, to
+; ';' or '!', ASCII case folded, white space collapsed), 0 if empty. The text is kept in
+; g_fstk so css_font_face_id can resolve the list later. Clobbers rcx, rdx, rdi, rsi.
+; ============================================================================
+css_intern_stack:
+    push r8
+    push r9
+    mov r8, rdi
+.trim:
+    test rsi, rsi
+    jz .empty
+    movzx eax, byte [rdi]
+    cmp eax, ' '
+    je .adv
+    cmp eax, 9
+    je .adv
+    cmp eax, 10
+    je .adv
+    cmp eax, 13
+    jne .go
+.adv:
+    inc rdi
+    dec rsi
+    jmp .trim
+.go:
+    mov r8, rdi                 ; start of the text
+    mov r9, rsi                 ; its length up to the end of the value
+    mov eax, 0x811C9DC5
+    xor edx, edx                ; pending space
+.lp:
+    test rsi, rsi
+    jz .fin
+    movzx ecx, byte [rdi]
+    cmp ecx, ';'
+    je .fin
+    cmp ecx, '!'
+    je .fin
+    inc rdi
+    dec rsi
+    cmp ecx, ' '
+    je .sp
+    cmp ecx, 9
+    je .sp
+    cmp ecx, 10
+    je .sp
+    cmp ecx, 13
+    je .sp
+    test edx, edx
+    jz .fold
+    xor eax, ' '
+    imul eax, eax, 16777619
+    xor edx, edx
+.fold:
+    cmp ecx, 'A'
+    jb .mix
+    cmp ecx, 'Z'
+    ja .mix
+    or ecx, 0x20
+.mix:
+    xor eax, ecx
+    imul eax, eax, 16777619
+    jmp .lp
+.sp:
+    mov edx, 1
+    jmp .lp
+.fin:
+    sub r9, rsi                 ; length of the value
+    cmp eax, 0x811C9DC5
+    je .empty
+    test eax, eax
+    jnz .look
+    mov eax, 1
+.look:
+    mov ecx, [rel g_fstk_count]
+    lea rdx, [rel g_fstk]
+    xor esi, esi
+.f:
+    cmp esi, ecx
+    jae .new
+    cmp [rdx], eax
+    je .out
+    add rdx, FSTK_STRIDE
+    inc esi
+    jmp .f
+.new:
+    cmp ecx, FSTK_MAX
+    jb .add
+    mov dword [rel g_fstk_count], 0     ; table full: start over (lists of earlier elements lose their fonts)
+    xor ecx, ecx
+    lea rdx, [rel g_fstk]
+.add:
+    mov [rdx], eax
+    mov dword [rdx + 4], -1
+    cmp r9, 239
+    jbe .len
+    mov r9d, 239
+.len:
+    mov [rdx + 8], r9d
+    mov dword [rdx + 12], 0
+    lea rdi, [rdx + 16]
+    mov rsi, r8
+    mov rcx, r9
+    push rax
+    rep movsb
+    pop rax
+    inc dword [rel g_fstk_count]
+    jmp .out
+.empty:
+    xor eax, eax
+.out:
+    pop r9
+    pop r8
+    ret
+
+; ============================================================================
+; css_font_face_id(edi=font-family hash from css_intern_stack) -> eax = font stack id (1..15)
+; for the list: its families that are @font-face faces or installed fonts, in list order; 0 if
+; none. The list is resolved once per page (g_ttf_gen changes when the faces are dropped).
 ; Preserves all registers except rax.
 ; ============================================================================
 css_font_face_id:
@@ -1052,19 +1174,177 @@ css_font_face_id:
     xor eax, eax
     test edi, edi
     jz .out
-    mov ecx, [rel g_ff_count]
+    mov ecx, [rel g_fstk_count]
+    lea rdx, [rel g_fstk]
+.lp:
     test ecx, ecx
     jz .out
-    lea rdx, [rel g_ff_tab]
-.lp:
     cmp [rdx], edi
     je .hit
+    add rdx, FSTK_STRIDE
+    dec ecx
+    jmp .lp
+.hit:
+    mov eax, [rel g_ttf_gen]
+    cmp [rdx + 12], eax
+    jne .resolve
+    mov eax, [rdx + 4]
+    test eax, eax
+    jns .out
+.resolve:
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16                 ; [0] family ids (8 bytes), [8] count; keeps 16-byte alignment
+    mov rbx, rdx
+    mov eax, [rel g_ttf_gen]
+    mov [rbx + 12], eax
+    mov dword [rbx + 4], 0
+    mov qword [rsp], 0
+    mov dword [rsp + 8], 0
+    lea r12, [rbx + 16]         ; cursor
+    mov eax, [rbx + 8]
+    lea r13, [r12 + rax]        ; end
+.fam:
+    cmp dword [rsp + 8], 6
+    jae .fin
+.sk:
+    cmp r12, r13
+    jae .fin
+    movzx eax, byte [r12]
+    cmp eax, ' '
+    je .sk1
+    cmp eax, ','
+    je .sk1
+    cmp eax, 9
+    je .sk1
+    cmp eax, 10
+    je .sk1
+    cmp eax, 13
+    jne .piece
+.sk1:
+    inc r12
+    jmp .sk
+.piece:
+    mov r14, r12                ; start of the name
+    xor ecx, ecx                ; open quote
+.pe:
+    cmp r12, r13
+    jae .pe_done
+    movzx eax, byte [r12]
+    test ecx, ecx
+    jnz .inq
+    cmp eax, ','
+    je .pe_done
+    cmp eax, '"'
+    je .q
+    cmp eax, "'"
+    jne .pe_nx
+.q:
+    mov ecx, eax
+    jmp .pe_nx
+.inq:
+    cmp eax, ecx
+    jne .pe_nx
+    xor ecx, ecx
+.pe_nx:
+    inc r12
+    jmp .pe
+.pe_done:
+    mov r15, r12                ; end of the name: trim spaces, then one pair of quotes
+.te:
+    cmp r15, r14
+    jbe .fam
+    movzx eax, byte [r15 - 1]
+    cmp eax, ' '
+    je .te1
+    cmp eax, 9
+    je .te1
+    cmp eax, 10
+    je .te1
+    cmp eax, 13
+    jne .te_done
+.te1:
+    dec r15
+    jmp .te
+.te_done:
+    mov rax, r15
+    sub rax, r14
+    cmp rax, 2
+    jb .named
+    movzx ecx, byte [r14]
+    cmp ecx, '"'
+    je .uq
+    cmp ecx, "'"
+    jne .named
+.uq:
+    cmp cl, [r15 - 1]
+    jne .named
+    inc r14
+    dec r15
+.named:
+    mov rdi, r14
+    mov rsi, r15
+    sub rsi, r14
+    jz .fam
+    call css_hash_family
+    mov ecx, [rel g_ff_count]
+    lea rdx, [rel g_ff_tab]
+.wf:
+    test ecx, ecx
+    jz .sys
+    cmp [rdx], eax
+    je .wf_hit
     add rdx, FF_STRIDE
     dec ecx
-    jnz .lp
-    jmp .out
-.hit:
+    jmp .wf
+.wf_hit:
     mov eax, [rdx + 4]
+    xor edx, edx
+    jmp .add
+.sys:
+    mov rdi, r14
+    mov rsi, r15
+    sub rsi, r14
+    call ttf_sys_family
+.add:
+    test eax, eax
+    jz .gen
+    mov ecx, [rsp + 8]
+    mov [rsp + rcx], al
+    inc dword [rsp + 8]
+.gen:
+    test edx, edx
+    jz .fam                     ; a generic family keyword ends the list
+.fin:
+    mov rdi, rsp
+    mov esi, [rsp + 8]
+    test esi, esi
+    jz .store
+    call ttf_stack_add
+    mov [rbx + 4], eax
+.store:
+    mov eax, [rbx + 4]
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
 .out:
     pop rdx
     pop rcx
@@ -6876,7 +7156,7 @@ css_parse_font_shorthand:
     lea rdi, [r12 + rax]
     mov rsi, r13
     sub rsi, rax
-    call css_hash_family
+    call css_intern_stack
     mov [r15 + CE_FONT_HASH], eax
 .chk_mono2:
     mov rdi, r12
@@ -9008,7 +9288,7 @@ css_parse_inline_prop:
     jz .ff_hash_done
     mov rdi, r14
     mov rsi, r15
-    call css_hash_family
+    call css_intern_stack
     mov r8, [rel g_css_cur_ext]
     mov [r8 + CE_FONT_HASH], eax
 .ff_hash_done:
@@ -20905,6 +21185,7 @@ css_parse_external_sheet:
     mov dword [rel g_import_count], 0
     mov dword [rel g_ff_count], 0
     mov dword [rel g_ffr_used], 0
+    mov dword [rel g_fstk_count], 0
 .ext_keep:
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
     mov dword [rel g_css_root_font_px], 16
