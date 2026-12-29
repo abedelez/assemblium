@@ -293,7 +293,7 @@ section .text
 
 global dom_init, dom_reset, dom_free
 global html_parse, html_parse_fragment
-global dom_get_attr, dom_set_attr
+global dom_get_attr, dom_set_attr, dom_toggle_checked
 global dom_get_by_id, dom_query_selector, dom_query_selector_all, dom_node_matches_simple
 global dom_get_text_content, dom_set_text_content
 global dom_set_inner_html, dom_get_outer_html
@@ -4194,6 +4194,199 @@ dom_get_shadow_host:
     ret
 .none:
     mov eax, -1
+    ret
+
+; ============================================================================
+; dom_toggle_checked(rdi=doc, esi=node_idx)
+; Click default action of a checkbox or radio (shared by the GUI and MCP click
+; paths). Checkbox: flip "checked". Radio: clear "checked" on every radio with
+; the same non-empty name in the same form (or, outside forms, in the document),
+; then set it on this one.
+; ============================================================================
+section .rodata
+dtc_checked: db "checked"
+dtc_type:    db "type"
+dtc_name:    db "name"
+dtc_radio:   db "radio"
+section .text
+
+; dtc_form_of(rdi=doc, esi=node) -> eax = nearest TAG_FORM ancestor index or -1
+dtc_form_of:
+    mov rax, [rdi + DOC_NODES_PTR]
+.up:
+    movsxd rcx, esi
+    shl rcx, 7
+    mov esi, [rax + rcx + NODE_PARENT]
+    test esi, esi
+    js .none
+    movsxd rcx, esi
+    shl rcx, 7
+    cmp dword [rax + rcx + NODE_TAG_ID], TAG_FORM
+    jne .up
+    mov eax, esi
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; dtc_unset(rdi=doc, esi=node) -> eax = 1 if "checked" was removed
+dtc_unset:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, esi
+    shl rcx, 7
+    lea r13, [rax + rcx + NODE_FIRST_ATTR]
+.lp:
+    mov r14d, [r13]
+    test r14d, r14d
+    js .absent
+    mov rax, [rbx + DOC_ATTRS_PTR]
+    movsxd rcx, r14d
+    shl rcx, 5
+    lea r12, [rax + rcx]
+    mov rdi, [r12 + ATTR_NAME_PTR]
+    mov esi, [r12 + ATTR_NAME_LEN]
+    lea rdx, [rel dtc_checked]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jnz .unlink
+    lea r13, [r12 + ATTR_NEXT]
+    jmp .lp
+.unlink:
+    mov eax, [r12 + ATTR_NEXT]
+    mov [r13], eax
+    mov eax, 1
+    jmp .out
+.absent:
+    xor eax, eax
+.out:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+dom_toggle_checked:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; [0],[8]=attr value; [16],[24]=name of this radio
+    mov rbx, rdi
+    mov r12d, esi
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    lea rdx, [rel dtc_type]
+    ; rdi/esi still hold doc/node
+    mov ecx, 4
+    call dom_get_attr
+    test eax, eax
+    jz .plain
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel dtc_radio]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .plain
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel dtc_name]
+    mov ecx, 4
+    lea r8, [rsp + 16]
+    lea r9, [rsp + 24]
+    call dom_get_attr
+    test eax, eax
+    jz .set
+    cmp qword [rsp + 24], 0
+    je .set
+    mov rdi, rbx
+    mov esi, r12d
+    call dtc_form_of
+    mov r13d, eax               ; our form (-1 = none)
+    xor r15d, r15d
+.scan:
+    cmp r15d, [rbx + DOC_NODE_COUNT]
+    jae .set
+    mov rax, [rbx + DOC_NODES_PTR]
+    mov rcx, r15
+    shl rcx, 7
+    cmp dword [rax + rcx + NODE_TYPE], NODE_ELEMENT
+    jne .next
+    cmp dword [rax + rcx + NODE_TAG_ID], TAG_INPUT
+    jne .next
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel dtc_type]
+    mov ecx, 4
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .next
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel dtc_radio]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .next
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel dtc_name]
+    mov ecx, 4
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .next
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 24]
+    call str_eq                 ; radio names are case-sensitive
+    test eax, eax
+    jz .next
+    mov rdi, rbx
+    mov esi, r15d
+    call dtc_form_of
+    cmp eax, r13d
+    jne .next
+    mov rdi, rbx
+    mov esi, r15d
+    call dtc_unset
+.next:
+    inc r15d
+    jmp .scan
+.plain:
+    mov rdi, rbx
+    mov esi, r12d
+    call dtc_unset
+    test eax, eax
+    jnz .out                    ; was checked, now cleared
+.set:
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel dtc_checked]
+    mov ecx, 7
+    lea r8, [rel dtc_checked]
+    mov r9d, 7
+    call dom_set_attr
+.out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 %ifidn __OUTPUT_FORMAT__, elf64

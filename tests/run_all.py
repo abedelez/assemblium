@@ -828,6 +828,18 @@ def test_v10_mcp_actions():
     subprocess.run([sys.executable, "tests/test_mcp_actions.py"], check=True)
 
 
+def test_radio_group_click():
+    subprocess.run([sys.executable, "tests/test_radio_group.py", BIN], check=True)
+
+
+def test_gui_xsend_forms():
+    """Real-window click test; only with a working X display and GUI_TESTS=1."""
+    if os.environ.get("GUI_TESTS") != "1":
+        print("[SKIP] test_gui_xsend_forms (set GUI_TESTS=1)")
+        return
+    subprocess.run([sys.executable, "tests/gui_xsend_forms.py", BIN], check=True)
+
+
 def test_v10_scraping_net():
     subprocess.run([sys.executable, "tests/test_scraping_net.py"], check=True)
 
@@ -872,6 +884,8 @@ if __name__ == "__main__":
     test_v10_media_aac_mse()
     test_v10_agent_cdp()
     test_v10_mcp_actions()
+    test_radio_group_click()
+    test_gui_xsend_forms()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
     print("=== ALL TESTS PASSED ===")

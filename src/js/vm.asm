@@ -960,9 +960,11 @@ g_local_storage:    resb LS_MAX_ENTRIES * LS_ENTRY_SIZE
 g_ws_slots:         resb WS_MAX_SLOTS * WS_SLOT_SIZE
 g_webgl_clear_col:  resd MAX_CANVASES
 g_vm_strict:        resd 1
+; 1 when the last click event had preventDefault() called (GUI follows a link only if 0)
+g_click_prevented:  resd 1
 
 section .data
-global g_js_jit_enabled, g_js_jit_used
+global g_js_jit_enabled, g_js_jit_used, g_click_prevented
 g_js_jit_enabled:   dd 1
 g_js_jit_used:      dd 0
 
@@ -18054,6 +18056,7 @@ js_trigger_click:
     push r14
     push r15
     sub rsp, 64
+    mov dword [rel g_click_prevented], 0
     mov rbx, rdi
     mov r12d, esi
     xor r13d, r13d
@@ -18128,6 +18131,10 @@ js_trigger_click:
     mov esi, r12d
     lea rdx, [rsp + 16]
     call es_dispatch_event
+    test eax, eax
+    setz al
+    movzx eax, al
+    mov [rel g_click_prevented], eax
     mov r13d, 1
 
 .done:
