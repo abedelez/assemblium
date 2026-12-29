@@ -928,6 +928,15 @@ def test_rtl_direction():
          '<div style="display:flex;gap:10px"><div>3</div><div>2</div><div>1</div></div>'),
         ("row-reverse in rtl", '<div dir="rtl" style="display:flex;gap:10px;flex-direction:row-reverse"><div>1</div><div>2</div><div>3</div></div>',
          '<div style="display:flex;gap:10px"><div>1</div><div>2</div><div>3</div></div>'),
+        # RTL containing block: a block with a fixed width sits at the right edge.
+        ("rtl fixed width", '<div dir="rtl"><div style="width:100px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;background:#c00;text-align:right">x</div></div>'),
+        ("rtl fixed margins", '<div dir="rtl"><div style="width:100px;margin-left:20px;margin-right:40px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;margin-right:40px;background:#c00;text-align:right">x</div></div>'),
+        ("rtl margin-right auto", '<div dir="rtl"><div style="width:100px;margin-right:auto;background:#c00">x</div></div>',
+         '<div><div style="width:100px;background:#c00;text-align:right">x</div></div>'),
+        ("ltr box in rtl page", '<div dir="rtl"><div dir="ltr" style="width:100px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;background:#c00">x</div></div>'),
         # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
         ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
         ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
@@ -946,7 +955,7 @@ def test_rtl_direction():
         assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
         assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
             "base direction does not change the order of mixed text"
-    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, start/end/left/right, inheritance, inline order)")
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, fixed-width blocks, start/end/left/right, inheritance, inline order)")
 
 
 if __name__ == "__main__":

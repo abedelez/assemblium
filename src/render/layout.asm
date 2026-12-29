@@ -10976,7 +10976,22 @@ lay_walk_node:
     test dword [r8 + CE_POS_MASK], CEPM_MARGIN_AUTO
     jnz .gb_ew_center
     test ecx, CEEF_ML_AUTO
+    jnz .gb_ew_ml_auto
+    ; No auto margin on the left: in an RTL containing block the box sits at the right edge
+    ; (CSS 2.1 10.3.3), unless margin-right is auto too (then it stays at the left).
+    test ecx, CEEF_MR_AUTO
+    jnz .gb_ew_set
+    mov edx, [r13 + NODE_PARENT]
+    test edx, edx
+    js .gb_ew_set
+    shl rdx, 7                  ; DomNode is 128 bytes
+    add rdx, [rbx + LCTX_NODES]
+    test byte [rdx + NODE_STYLE_ALIGN], ALIGN_RTL
     jz .gb_ew_set
+    mov edx, esi
+    sub edx, eax
+    jmp .gb_ew_apply_dx
+.gb_ew_ml_auto:
     test ecx, CEEF_MR_AUTO
     jnz .gb_ew_center
     ; margin-left: auto ONLY -> push flush right!
