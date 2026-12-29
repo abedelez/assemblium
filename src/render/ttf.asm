@@ -19,7 +19,9 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       7
+%define TTF_MAX_FONTS       15
+%define TF_SLOT_WEB0        7           ; web @font-face slots 7..14
+%define TTF_WEB_SLOTS       8
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -167,9 +169,28 @@ ttf_arabic_forms:
     dw 0xFEEF, 0xFEF0, 0x0000, 0x0000   ; 0x0649 ALEF MAKSURA (R)
     dw 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4   ; 0x064A YEH (D)
 
+; Persian letters outside U+0621..U+064A (Presentation Forms-A).
+; Same entry layout: dw isolated, final, initial, medial.
+; The index in this table is the index returned by _ttf_persian_index.
+align 2
+ttf_persian_forms:
+    dw 0xFB56, 0xFB57, 0xFB58, 0xFB59   ; 0 0x067E PEH (D)
+    dw 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D   ; 1 0x0686 TCHEH (D)
+    dw 0xFB8A, 0xFB8B, 0x0000, 0x0000   ; 2 0x0698 JEH (R)
+    dw 0xFB8E, 0xFB8F, 0xFB90, 0xFB91   ; 3 0x06A9 KEHEH (D)
+    dw 0xFB92, 0xFB93, 0xFB94, 0xFB95   ; 4 0x06AF GAF (D)
+    dw 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF   ; 5 0x06CC FARSI YEH (D)
+
+align 2
+ttf_persian_base: dw 0x067E, 0x0686, 0x0698, 0x06A9, 0x06AF, 0x06CC
+
 section .bss
 align 8
 g_ttf_active:       resd 1
+g_gs_end:           resq 1
+g_gs_list:          resq 1
+g_gs_nglyphs:       resd 1
+g_ttf_base_rtl:     resb 1          ; 1 = paragraph base direction is RTL (set by layout while drawing a text item)
 g_ttf_units_per_em: resd 1
 g_ttf_loca_fmt:     resd 1
 g_ttf_num_glyphs:   resd 1
@@ -180,6 +201,9 @@ g_ttf_cmap4_segs:   resd 1
 g_ttf_cmap12_groups: resd 1
 g_ttf_font_cnt:     resd 1
 g_ttf_style:        resd 1
+g_ttf_load_slot:    resd 1                  ; slot that ttf_load_memory fills (0 = primary)
+g_ttf_web_fam:      resb TTF_WEB_SLOTS      ; family id of each web slot
+g_ttf_web_bold:     resb TTF_WEB_SLOTS      ; 1 if the face is bold
 g_ttf_clip_active:  resd 1
 g_ttf_clip_x0:      resd 1
 g_ttf_clip_y0:      resd 1
@@ -215,10 +239,10 @@ g_ttf_max_y:        resq 1
 
 section .text
 
-global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
+global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats, ttf_set_load_slot, ttf_web_reset, g_ttf_load_slot
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
-global ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
+global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
 global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
 
@@ -416,10 +440,11 @@ ttf_is_active:
 
 ; ============================================================================
 ; ttf_set_style(edi=style_flags)
-; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif
+; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif,
+; bits 4..7 = web font family id (0 = none)
 ; ============================================================================
 ttf_set_style:
-    and edi, 15
+    and edi, 0xFF
     mov [rel g_ttf_style], edi
     ret
 
@@ -944,7 +969,10 @@ _ttf_ensure_buffers:
 ; ============================================================================
 ttf_load_memory:
     push rbx
+    mov eax, [rel g_ttf_load_slot]
+    imul eax, eax, TF_STRUCT_SIZE
     lea rbx, [rel g_ttf_fonts]
+    add rbx, rax
     mov rdx, rbx
     call _ttf_parse_sfnt_into
     test eax, eax
@@ -966,6 +994,53 @@ ttf_load_memory:
 .fail:
     xor eax, eax
     pop rbx
+    ret
+
+; ============================================================================
+; ttf_set_load_slot(edi=slot, esi=family id, edx=bold)
+; Selects the font slot that the next ttf_load_memory fills. For a web slot
+; (TF_SLOT_WEB0..) it also records the family id and the weight of the face.
+; ============================================================================
+ttf_set_load_slot:
+    mov [rel g_ttf_load_slot], edi
+    sub edi, TF_SLOT_WEB0
+    jb .r
+    cmp edi, TTF_WEB_SLOTS
+    jae .r
+    lea rax, [rel g_ttf_web_fam]
+    mov [rax + rdi], sil
+    lea rax, [rel g_ttf_web_bold]
+    mov [rax + rdi], dl
+.r:
+    ret
+
+; ============================================================================
+; ttf_web_reset()
+; Drops the web fonts of the previous page: the web slots become inactive and,
+; if any was active, the glyph cache is cleared. Load target goes back to slot 0.
+; ============================================================================
+ttf_web_reset:
+    mov dword [rel g_ttf_load_slot], 0
+    lea rdx, [rel g_ttf_fonts + TF_SLOT_WEB0 * TF_STRUCT_SIZE]
+    xor eax, eax                ; any active
+    mov ecx, TTF_WEB_SLOTS
+.lp:
+    cmp dword [rdx + TF_ACTIVE], 0
+    je .nx
+    mov dword [rdx + TF_ACTIVE], 0
+    mov eax, 1
+.nx:
+    add rdx, TF_STRUCT_SIZE
+    dec ecx
+    jnz .lp
+    test eax, eax
+    jz .r
+    cmp qword [rel g_ttf_cache_ptr], 0
+    je .r
+    sub rsp, 8
+    call _ttf_ensure_buffers
+    add rsp, 8
+.r:
     ret
 
 ; ============================================================================
@@ -2459,6 +2534,453 @@ _ttf_rasterize_slot:
     ret
 
 ; ============================================================================
+; GSUB support for Arabic-script joined forms in fonts that have no
+; presentation-form code points (Arabic Presentation Forms-A/B) in the cmap.
+; Only single substitution lookups (type 1, or type 7 wrapping type 1) of
+; the features init, medi and fina are used. Every read is bounds-checked
+; against g_gs_end (end of the font file).
+; ============================================================================
+
+; _gs_u16(rdi=ptr) -> eax = big-endian u16, or -1 if out of range. Clobbers rdx.
+_gs_u16:
+    lea rdx, [rdi + 2]
+    cmp rdx, [rel g_gs_end]
+    ja .bad
+    movzx eax, word [rdi]
+    rol ax, 8
+    ret
+.bad:
+    mov eax, -1
+    ret
+
+; _gs_cov(rdi=coverage table, esi=glyph) -> eax = coverage index, or -1
+_gs_cov:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; format
+    lea rdi, [rbx + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    mov r14d, eax                   ; count
+    xor ecx, ecx
+    mov esi, r12d
+    cmp r13d, 1
+    je .f1
+    cmp r13d, 2
+    jne .none
+.f2:                                ; ranges: start, end, startCoverageIndex
+    cmp ecx, r14d
+    jae .none
+    lea eax, [ecx + ecx * 2]
+    lea rdi, [rbx + 4 + rax * 2]
+    push rcx
+    call _gs_u16
+    mov r8d, eax                    ; start
+    add rdi, 2
+    call _gs_u16
+    mov r9d, eax                    ; end
+    add rdi, 2
+    call _gs_u16
+    pop rcx
+    cmp r8d, 0xFFFF
+    ja .none
+    cmp r9d, 0xFFFF
+    ja .none
+    cmp eax, 0xFFFF
+    ja .none
+    cmp r12d, r8d
+    jb .f2_next
+    cmp r12d, r9d
+    ja .f2_next
+    add eax, r12d
+    sub eax, r8d
+    jmp .out
+.f2_next:
+    inc ecx
+    jmp .f2
+.f1:                                ; glyph array
+    cmp ecx, r14d
+    jae .none
+    lea rdi, [rbx + 4 + rcx * 2]
+    push rcx
+    call _gs_u16
+    pop rcx
+    cmp eax, r12d
+    je .hit1
+    inc ecx
+    jmp .f1
+.hit1:
+    mov eax, ecx
+    jmp .out
+.none:
+    mov eax, -1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _gs_subst(rdi=single substitution subtable, esi=glyph) -> eax = new glyph, or 0
+_gs_subst:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; format
+    lea rdi, [rbx + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    lea rdi, [rbx + rax]
+    mov esi, r12d
+    call _gs_cov
+    test eax, eax
+    js .none
+    mov r14d, eax                   ; coverage index
+    lea rdi, [rbx + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    cmp r13d, 1
+    je .fmt1
+    cmp r13d, 2
+    jne .none
+    cmp r14d, eax                   ; index >= glyphCount
+    jae .none
+    lea rdi, [rbx + 6 + r14 * 2]
+    call _gs_u16
+    jmp .check
+.fmt1:
+    movsx eax, ax                   ; deltaGlyphID is signed
+    add eax, r12d
+    and eax, 0xFFFF
+.check:
+    cmp eax, 0xFFFF
+    ja .none
+    cmp eax, [rel g_gs_nglyphs]
+    jae .none
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _gs_lookup(rdi=lookup table, esi=glyph) -> eax = new glyph, or 0
+_gs_lookup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi
+    mov r12d, esi
+    call _gs_u16
+    mov r13d, eax                   ; lookup type
+    cmp r13d, 1
+    je .type_ok
+    cmp r13d, 7
+    jne .none
+.type_ok:
+    lea rdi, [rbx + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    mov r14d, eax                   ; subtable count
+    xor r15d, r15d
+.sub_lp:
+    cmp r15d, r14d
+    jae .none
+    lea rdi, [rbx + 6 + r15 * 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .none
+    lea rbp, [rbx + rax]            ; subtable
+    cmp r13d, 7
+    jne .go
+    lea rdi, [rbp + 2]              ; extension: type must be 1
+    call _gs_u16
+    cmp eax, 1
+    jne .next
+    lea rdi, [rbp + 4]              ; 32-bit offset
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .next
+    shl eax, 16
+    mov ecx, eax
+    lea rdi, [rbp + 6]
+    push rcx
+    call _gs_u16
+    pop rcx
+    cmp eax, 0xFFFF
+    ja .next
+    or eax, ecx
+    add rbp, rax
+.go:
+    mov rdi, rbp
+    mov esi, r12d
+    call _gs_subst
+    test eax, eax
+    jnz .out
+.next:
+    inc r15d
+    jmp .sub_lp
+.none:
+    xor eax, eax
+.out:
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _ttf_gsub_single(rdi=font, esi=glyph, edx=feature tag as a little-endian dword)
+;   -> eax = substituted glyph; 0 = the font has the feature but no substitution
+;      for this glyph; -1 = no GSUB table or the feature is not in the font.
+; The script and language lists are not used: the first match of any script wins.
+_ttf_gsub_single:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 24                     ; [rsp] lookup index j, [rsp+8] count, [rsp+16] feature seen
+    mov qword [rsp + 16], 0
+    mov r14d, esi
+    mov ebp, edx
+    mov r12, [rdi + TF_DATA]
+    test r12, r12
+    jz .absent
+    mov rax, [rdi + TF_SIZE_BYTES]
+    cmp rax, 64
+    jb .absent
+    add rax, r12
+    mov [rel g_gs_end], rax
+    mov eax, [rdi + TF_NUM_GLYPHS]
+    mov [rel g_gs_nglyphs], eax
+    lea rdi, [r12 + 4]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    mov r13d, eax                   ; numTables
+    xor ebx, ebx
+.dir_lp:
+    cmp ebx, r13d
+    jae .absent
+    mov eax, ebx
+    shl eax, 4
+    lea r15, [r12 + rax + 12]       ; table record
+    lea rdi, [r15 + 14]
+    call _gs_u16                    ; makes sure the whole record is in the file
+    cmp eax, 0xFFFF
+    ja .absent
+    cmp dword [r15], 0x42555347     ; 'GSUB'
+    je .got_gsub
+    inc ebx
+    jmp .dir_lp
+.got_gsub:
+    mov eax, [r15 + 8]
+    bswap eax
+    mov ecx, [r15 + 12]
+    bswap ecx
+    cmp ecx, 10
+    jb .absent
+    lea r15, [r12 + rax]            ; GSUB table
+    lea rdi, [r15 + 6]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    lea rbx, [r15 + rax]            ; FeatureList
+    lea rdi, [r15 + 8]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    add r15, rax                    ; LookupList
+    mov [rel g_gs_list], r15
+    mov rdi, rbx
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .absent
+    mov r13d, eax                   ; feature count
+    xor r12d, r12d                  ; feature index
+.feat_lp:
+    cmp r12d, r13d
+    jae .done
+    lea eax, [r12 + r12 * 2]
+    lea rdi, [rbx + rax * 2 + 2 + 4]
+    call _gs_u16                    ; feature offset (also checks the record)
+    cmp eax, 0xFFFF
+    ja .done
+    cmp dword [rdi - 4], ebp        ; tag
+    jne .feat_next
+    mov qword [rsp + 16], 1
+    lea r15, [rbx + rax]            ; Feature table
+    lea rdi, [r15 + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .feat_next
+    mov [rsp + 8], rax              ; lookup count
+    mov qword [rsp], 0
+.lk_lp:
+    mov rax, [rsp]
+    cmp rax, [rsp + 8]
+    jae .feat_next
+    lea rdi, [r15 + 4 + rax * 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .feat_next
+    mov r8d, eax                    ; lookup index
+    mov rdi, [rel g_gs_list]
+    push r8
+    call _gs_u16                    ; lookupCount
+    pop r8
+    cmp eax, 0xFFFF
+    ja .feat_next
+    cmp r8d, eax
+    jae .lk_next
+    mov rdi, [rel g_gs_list]
+    lea rdi, [rdi + r8 * 2 + 2]
+    call _gs_u16
+    cmp eax, 0xFFFF
+    ja .lk_next
+    mov rdi, [rel g_gs_list]
+    add rdi, rax
+    mov esi, r14d
+    call _gs_lookup
+    test eax, eax
+    jnz .out
+.lk_next:
+    inc qword [rsp]
+    jmp .lk_lp
+.feat_next:
+    inc r12d
+    jmp .feat_lp
+.done:
+    xor eax, eax
+    cmp qword [rsp + 16], 0
+    jne .out
+.absent:
+    mov eax, -1
+.out:
+    add rsp, 24
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _ttf_arabic_gsub_glyph(rdi=font, esi=codepoint) -> eax = glyph id, or 0
+; For a presentation-form code point (U+FB50..U+FDFF, U+FE70..U+FEFF) that the
+; font does not have: finds the base letter and the joining form from the
+; shaping tables, takes the glyph of the base letter from the cmap and applies
+; the GSUB feature of that form (fina, init, medi). Isolated form: base glyph.
+; The lam-alef ligatures (U+FEF5..U+FEFC) are not handled: returns 0.
+_ttf_arabic_gsub_glyph:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi
+    xor eax, eax
+    cmp esi, 0xFB50
+    jb .out
+    cmp esi, 0xFDFF
+    jbe .range_ok
+    cmp esi, 0xFE70
+    jb .out
+    cmp esi, 0xFEFF
+    ja .out
+.range_ok:
+    lea r8, [rel ttf_arabic_forms]  ; 42 entries x 4 forms
+    xor ecx, ecx
+.scan_ar:
+    cmp ecx, 42 * 4
+    jae .try_persian
+    cmp word [r8 + rcx * 2], r12w
+    je .found_ar
+    inc ecx
+    jmp .scan_ar
+.found_ar:
+    mov r13d, ecx
+    shr r13d, 2
+    add r13d, 0x0621                ; base letter
+    and ecx, 3                      ; form: 0 iso, 1 fina, 2 init, 3 medi
+    jmp .have_form
+.try_persian:
+    lea r8, [rel ttf_persian_forms] ; 6 entries x 4 forms
+    xor ecx, ecx
+.scan_fa:
+    cmp ecx, 6 * 4
+    jae .none
+    cmp word [r8 + rcx * 2], r12w
+    je .found_fa
+    inc ecx
+    jmp .scan_fa
+.found_fa:
+    mov eax, ecx
+    shr eax, 2
+    lea r8, [rel ttf_persian_base]
+    movzx r13d, word [r8 + rax * 2]
+    and ecx, 3
+.have_form:
+    mov r15d, ecx
+    mov rdi, rbx
+    mov esi, r13d
+    call _ttf_find_glyph_in_font
+    test eax, eax
+    jz .none
+    test r15d, r15d
+    jz .out                         ; isolated: the base glyph
+    mov r14d, eax
+    mov edx, 0x616E6966             ; 'fina'
+    cmp r15d, 1
+    je .tag_ok
+    mov edx, 0x74696E69             ; 'init'
+    cmp r15d, 2
+    je .tag_ok
+    mov edx, 0x6964656D             ; 'medi'
+.tag_ok:
+    mov rdi, rbx
+    mov esi, r14d
+    call _ttf_gsub_single
+    cmp eax, -1
+    je .none                        ; the font has no such feature: use the next font
+    test eax, eax
+    jnz .out
+    mov eax, r14d                   ; feature present, glyph not changed by it
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: _ttf_get_glyph_slot(edi=codepoint, esi=px_size) -> rax=slot_ptr
 ; Looks up (cp, px_size, style_flags) in hash cache; rasterizes on miss.
 ; Uses style-preferred font search order (Mono / Bold / Regular + Fallbacks).
@@ -2475,7 +2997,7 @@ _ttf_get_glyph_slot:
 
     ; Pack style_key into high 16 bits of cache key: key_px = (style << 16) | px_size
     mov edx, [rel g_ttf_style]
-    and edx, 7
+    and edx, 0xFF
     mov eax, edx
     shl eax, 16
     or eax, r13d                ; eax = key_px
@@ -2514,6 +3036,70 @@ _ttf_get_glyph_slot:
     push r15
     sub rsp, 8                  ; align stack: 3 + 1 + 2 pushes = 6 (even) + 8 = aligned!
     lea r14, [rel g_ttf_fonts]
+    ; Web family (style bits 4..7): try its faces first, the face with the wanted weight
+    ; before the others; if none has the glyph, use the normal order below.
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    jz .no_web
+    push 0                      ; candidate font ptr (any weight)
+    push 0                      ; candidate glyph id
+    xor r15d, r15d              ; web slot index
+.web_lp:
+    lea rcx, [rel g_ttf_web_fam]
+    movzx edx, byte [rcx + r15]
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    cmp edx, eax
+    jne .web_next
+    lea eax, [r15 + TF_SLOT_WEB0]
+    imul rdx, rax, TF_STRUCT_SIZE
+    lea rdi, [r14 + rdx]
+    cmp dword [rdi + TF_ACTIVE], 0
+    je .web_next
+    mov esi, r12d
+    push rdi
+    sub rsp, 8
+    call _ttf_find_glyph_in_font
+    add rsp, 8
+    pop rdi
+    test eax, eax
+    jnz .web_got
+    push rdi                    ; no cmap entry: try GSUB joined forms (Arabic script)
+    sub rsp, 8
+    mov esi, r12d
+    call _ttf_arabic_gsub_glyph
+    add rsp, 8
+    pop rdi
+    test eax, eax
+    jz .web_next
+.web_got:
+    lea rcx, [rel g_ttf_web_bold]
+    movzx edx, byte [rcx + r15]
+    mov ecx, [rel g_ttf_style]
+    and ecx, 1
+    cmp edx, ecx
+    je .web_exact
+    cmp qword [rsp + 8], 0
+    jne .web_next
+    mov [rsp + 8], rdi
+    mov [rsp], rax
+.web_next:
+    inc r15d
+    cmp r15d, TTF_WEB_SLOTS
+    jb .web_lp
+    mov rdx, [rsp + 8]
+    mov rax, [rsp]
+    add rsp, 16
+    test rdx, rdx
+    jnz .fb_done
+    jmp .no_web
+.web_exact:
+    mov rdx, rdi
+    add rsp, 16
+    jmp .fb_done
+.no_web:
     mov eax, [rel g_ttf_style]
     test eax, TTF_STYLE_MONO
     jnz .ord_mono
@@ -2607,6 +3193,33 @@ _ttf_has_bidi_bytes:
     ret
 
 ; ============================================================================
+; Internal: _ttf_persian_index(edi=cp) -> eax (index in ttf_persian_forms, or -1)
+; Persian letters that are not in U+0621..U+064A. Changes only eax.
+; ============================================================================
+_ttf_persian_index:
+    mov eax, 0
+    cmp edi, 0x067E
+    je .ret
+    mov eax, 1
+    cmp edi, 0x0686
+    je .ret
+    mov eax, 2
+    cmp edi, 0x0698
+    je .ret
+    mov eax, 3
+    cmp edi, 0x06A9
+    je .ret
+    mov eax, 4
+    cmp edi, 0x06AF
+    je .ret
+    mov eax, 5
+    cmp edi, 0x06CC
+    je .ret
+    mov eax, -1
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: _ttf_ar_join_class(edi=cp) -> eax
 ;   0 = non-joining, 1 = right-joining, 2 = dual-joining, 3 = transparent mark
 ; ============================================================================
@@ -2619,9 +3232,9 @@ _ttf_ar_join_class:
     je .trans
 .chk_letter:
     cmp edi, 0x0621
-    jb .none
+    jb .chk_persian
     cmp edi, 0x064A
-    ja .none
+    ja .chk_persian
     sub edi, 0x0621
     lea r8, [rel ttf_arabic_forms]
     cmp word [r8 + rdi * 8 + 4], 0
@@ -2631,6 +3244,16 @@ _ttf_ar_join_class:
 .none:
     xor eax, eax
     ret
+.chk_persian:
+    call _ttf_persian_index     ; edi = cp (unchanged on this path)
+    test eax, eax
+    js .none
+    lea r8, [rel ttf_persian_forms]
+    cmp word [r8 + rax * 8 + 4], 0
+    jne .dual
+    cmp word [r8 + rax * 8 + 2], 0
+    jne .right
+    jmp .none
 .right:
     mov eax, 1
     ret
@@ -2739,11 +3362,85 @@ _ttf_mirror_bracket:
     ret
 
 ; ============================================================================
+; Internal: _ttf_rev_range(rsi=cps, ecx=lo, edx=hi)
+; Reverses cps[lo..hi] in place and mirrors paired brackets. Clobbers eax, edi, ecx, edx, r8d.
+; ============================================================================
+_ttf_rev_range:
+.lp:
+    cmp ecx, edx
+    jge .mid
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov r8d, eax
+    mov edi, [rsi + rdx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+    mov [rsi + rdx * 4], r8d
+    inc ecx
+    dec edx
+    jmp .lp
+.mid:
+    jne .ret
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+.ret:
+    ret
+
+; ============================================================================
+; Internal: _ttf_bidi_class(edi=cp) -> eax: 0 neutral, 1 strong LTR (letter), 2 number, 3 strong RTL
+; Numbers: ASCII digits, U+0660..U+0669 and U+06F0..U+06F9.
+; ============================================================================
+_ttf_bidi_class:
+    mov eax, edi
+    sub eax, 0x30
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x0660
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x06F0
+    cmp eax, 9
+    jbe .digit
+    cmp edi, 0x00AB
+    je .neutral
+    cmp edi, 0x00BB
+    je .neutral
+    lea eax, [rdi - 0x2000]
+    cmp eax, 0x6F
+    jbe .neutral                ; general punctuation (dashes, quotes, ZW chars)
+    push rdi
+    call _ttf_is_rtl
+    pop rdi
+    test eax, eax
+    jnz .rtl
+    push rdi
+    call _ttf_is_bidi_neutral
+    pop rdi
+    test eax, eax
+    jnz .neutral
+    mov eax, 1
+    ret
+.digit:
+    mov eax, 2
+    ret
+.rtl:
+    mov eax, 3
+    ret
+.neutral:
+    xor eax, eax
+    ret
+
+; ============================================================================
 ; ttf_shape_bidi(rdi=src_utf8, rsi=src_len, rdx=out_codepoints_u32, ecx=max_cps)
 ; -> eax = num_cps
 ; Pure-ASM Unicode BiDi + Arabic Contextual Shaper:
 ; - Fast path when all bytes < 0xD6 (ASCII/Latin/European: decode only, 0 BiDi)
-; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B)
+; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B;
+;   Persian PEH/TCHEH/JEH/KEHEH/GAF/FARSI YEH -> Presentation Forms-A)
+; - ZWNJ (U+200C) breaks joining and is removed; Persian digits stay LTR
 ; - 4 Lam+Alef ligatures (U+0644 + U+0622/0623/0625/0627 -> U+FEF5..U+FEFC)
 ; - Visual reversal of contiguous RTL runs (Arabic/Hebrew + sandwiched neutrals)
 ; ============================================================================
@@ -2809,6 +3506,14 @@ ttf_shape_bidi:
     jge .ar_done
     mov eax, [r14 + r12 * 4]    ; cp
 
+    ; ZWNJ (U+200C): ends joining and is not drawn
+    cmp eax, 0x200C
+    jne .ar_chk_trans
+    xor ebx, ebx
+    inc r12d
+    jmp .ar_loop
+
+.ar_chk_trans:
     ; Transparent diacritics (U+064B..U+065F, U+0670) preserve prev_joins_left
     cmp eax, 0x064B
     jb .ar_chk_lam
@@ -2855,15 +3560,30 @@ ttf_shape_bidi:
 
 .ar_chk_range:
     cmp eax, 0x0621
-    jb .ar_passthrough
+    jb .ar_chk_persian
     cmp eax, 0x064A
-    ja .ar_passthrough
+    ja .ar_chk_persian
 
     ; Lookup Presentation Forms-B entry for (cp - 0x0621)
     mov ecx, eax
     sub ecx, 0x0621
     lea r8, [rel ttf_arabic_forms]
     lea r8, [r8 + rcx * 8]
+    jmp .ar_have_entry
+
+.ar_chk_persian:
+    ; Persian letters: PEH, TCHEH, JEH, KEHEH, GAF, FARSI YEH
+    mov edi, eax
+    call _ttf_persian_index
+    test eax, eax
+    jns .ar_persian_hit
+    mov eax, edi
+    jmp .ar_passthrough
+.ar_persian_hit:
+    lea r8, [rel ttf_persian_forms]
+    lea r8, [r8 + rax * 8]
+
+.ar_have_entry:
     movzx r9d, word [r8]        ; isolated
     test r9d, r9d
     jz .ar_passthrough          ; unused slot 0x063B..0x063F
@@ -2942,6 +3662,9 @@ ttf_shape_bidi:
 .ar_done:
     mov ebp, r13d               ; updated codepoint count
 
+    cmp byte [rel g_ttf_base_rtl], 0
+    jne .base_rtl
+
     ; Pass 3: Visual reversal of contiguous RTL runs
     xor r12d, r12d              ; i = 0
 .bidi_loop:
@@ -2997,12 +3720,133 @@ ttf_shape_bidi:
     call _ttf_mirror_bracket
     mov [r14 + rcx * 4], eax
 .rev_done:
+    ; Numbers stay left-to-right: reverse each run of U+06F0..U+06F9 back
+    mov ecx, r12d
+.dg_scan:
+    cmp ecx, r13d
+    jg .dg_done
+    mov eax, [r14 + rcx * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_next
+    mov edx, ecx                ; start of the digit run
+.dg_ext:
+    lea r9d, [rcx + 1]
+    cmp r9d, r13d
+    jg .dg_rev
+    mov eax, [r14 + r9 * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_rev
+    mov ecx, r9d
+    jmp .dg_ext
+.dg_rev:
+    mov r8d, ecx                ; end
+    mov r10d, edx               ; start
+.dg_swap:
+    cmp r10d, r8d
+    jge .dg_next
+    mov eax, [r14 + r10 * 4]
+    mov r11d, [r14 + r8 * 4]
+    mov [r14 + r10 * 4], r11d
+    mov [r14 + r8 * 4], eax
+    inc r10d
+    dec r8d
+    jmp .dg_swap
+.dg_next:
+    inc ecx
+    jmp .dg_scan
+.dg_done:
     lea r12d, [r13d + 1]
     jmp .bidi_loop
 
 .bidi_next:
     inc r12d
     jmp .bidi_loop
+
+    ; Pass 3 for an RTL base direction (UAX #9, paragraph level 1).
+    ; Step 1, in logical order: reverse each LTR run (letters, numbers) in place.
+    ;   A run starts at a letter (class L) or a number (class D). Next chars join it when
+    ;   they touch it, or when only neutrals lie between and the run so far ends in L
+    ;   (rules W7, N1). A number that follows only numbers joins over one "," "." ":" "/"
+    ;   (rule W4). An RTL char ends the run. Neutrals next to RTL text keep the base direction.
+    ; Step 2: reverse the whole text. Chars of a run are reversed twice, so they keep
+    ;   their reading order and only the run moves.
+.base_rtl:
+    test ebp, ebp
+    jle .done
+    xor r12d, r12d              ; i = 0
+.br_scan:
+    cmp r12d, ebp
+    jge .br_flip
+    mov edi, [r14 + r12 * 4]
+    call _ttf_bidi_class
+    cmp eax, 1
+    je .br_start_l
+    cmp eax, 2
+    je .br_start_d
+    inc r12d
+    jmp .br_scan
+.br_start_l:
+    mov r9d, 1                  ; state: run so far ends in L
+    jmp .br_run
+.br_start_d:
+    xor r9d, r9d                ; state: run so far is only numbers
+.br_run:
+    mov r13d, r12d              ; run_end = run_start
+    lea ebx, [r12d + 1]         ; j
+.br_ext:
+    cmp ebx, ebp
+    jge .br_rev
+    mov edi, [r14 + rbx * 4]
+    call _ttf_bidi_class
+    test eax, eax
+    jz .br_gap                  ; neutral: look further
+    cmp eax, 3
+    je .br_rev                  ; RTL char ends the run
+    lea ecx, [r13d + 1]
+    cmp ebx, ecx
+    je .br_merge                ; touches the run
+    test r9d, r9d
+    jnz .br_merge               ; L, neutrals, then L or number
+    cmp eax, 2
+    jne .br_rev
+    lea ecx, [r13d + 2]
+    cmp ebx, ecx
+    jne .br_rev
+    mov edi, [r14 + r13 * 4 + 4]    ; the one neutral between two numbers
+    cmp edi, ','
+    je .br_merge
+    cmp edi, '.'
+    je .br_merge
+    cmp edi, ':'
+    je .br_merge
+    cmp edi, '/'
+    jne .br_rev
+.br_merge:
+    cmp eax, 1
+    jne .br_m2
+    mov r9d, 1                  ; an L char makes the run end in L
+.br_m2:
+    mov r13d, ebx
+    inc ebx
+    jmp .br_ext
+.br_gap:
+    inc ebx
+    jmp .br_ext
+.br_rev:
+    mov rsi, r14
+    mov ecx, r12d
+    mov edx, r13d
+    call _ttf_rev_range
+    lea r12d, [r13d + 1]
+    jmp .br_scan
+.br_flip:
+    mov rsi, r14
+    xor ecx, ecx
+    lea edx, [rbp - 1]
+    call _ttf_rev_range
+    jmp .done
 
 .done:
     mov eax, ebp

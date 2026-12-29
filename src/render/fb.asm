@@ -3616,6 +3616,10 @@ fb_measure_text_styled:
     and eax, 0x40
     shr eax, 3
     or edi, eax
+    mov eax, r15d
+    and eax, 0xF00              ; web font family id -> style bits 4..7
+    shr eax, 4
+    or edi, eax
     call ttf_set_style
 
     ; Check if synthetic bold (+1px/glyph) needed: (bold && !mono && !has_bold_font)
@@ -3808,6 +3812,10 @@ fb_draw_text_styled:
     mov eax, [rsp + 28]
     and eax, 0x40
     shr eax, 3
+    or edi, eax
+    mov eax, [rsp + 28]
+    and eax, 0xF00              ; web font family id -> style bits 4..7
+    shr eax, 4
     or edi, eax
     call ttf_set_style
 
