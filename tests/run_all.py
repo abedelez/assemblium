@@ -836,6 +836,14 @@ def test_v10_js_formdata():
     subprocess.run([sys.executable, "tests/test_js_forms.py", "formdata", BIN], check=True)
 
 
+def test_v10_js_form_reentrant():
+    subprocess.run([sys.executable, "tests/test_js_forms.py", "reentrant", BIN], check=True)
+
+
+def test_v10_js_xhr_ctype():
+    subprocess.run([sys.executable, "tests/test_js_forms.py", "ctype", BIN], check=True)
+
+
 def test_v10_scraping_net():
     subprocess.run([sys.executable, "tests/test_scraping_net.py"], check=True)
 
@@ -882,6 +890,8 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_js_form_submit()
     test_v10_js_formdata()
+    test_v10_js_form_reentrant()
+    test_v10_js_xhr_ctype()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
     print("=== ALL TESTS PASSED ===")

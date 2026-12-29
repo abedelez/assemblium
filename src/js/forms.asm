@@ -329,6 +329,68 @@ fs_push_val:
     pop rbx
     ret
 
+; fs_elem(rdx=HARR data ptr, rax=byte offset) -> rdi = string ptr, rsi = length (0, 0 unless the element is a string)
+fs_elem:
+    xor edi, edi
+    xor esi, esi
+    cmp dword [rdx + rax + VAL_TYPE], JVT_STR
+    jne .r
+    mov rdi, [rdx + rax + VAL_DATA]
+    mov rsi, [rdx + rax + VAL_LEN]
+.r:
+    ret
+
+; fs_push_kv(rdi=vm, esi=keys, edx=vals, rcx=key val*, r8=value val*)
+; Both arguments become strings BEFORE anything is pushed: toString()/valueOf() run page JS that may
+; touch these arrays, and a half-pushed pair would leave the two arrays with different lengths.
+fs_push_kv:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 56                 ; [0..23] key str, [24..47] value str
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14, r8
+    mov rsi, rcx
+    lea rdx, [rsp]
+    call fs_str_val
+    mov rdi, rbx
+    mov rsi, r14
+    lea rdx, [rsp + 24]
+    call fs_str_val
+    cmp qword [rsp + VAL_DATA], 0   ; arena full: push nothing
+    je .ret
+    cmp qword [rsp + 24 + VAL_DATA], 0
+    je .ret
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call vm_harr_push
+    test eax, eax
+    jz .ret
+    mov rdi, rbx
+    mov esi, r13d
+    lea rdx, [rsp + 24]
+    call vm_harr_push
+    test eax, eax
+    jnz .ret
+    mov rdi, rbx                ; the value did not fit: take the key back
+    mov esi, r12d
+    call fs_harr
+    mov rdi, rax
+    mov esi, [rax + HARR_LEN]
+    dec esi
+    call fs_remove
+.ret:
+    add rsp, 56
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 ; fs_harr(rdi=vm, esi=arr) -> rax = HARR*
 fs_harr:
     mov esi, esi
@@ -460,21 +522,26 @@ fs_serialize:
     mov esi, edx
     call fs_harr
     mov r13, rax
+    mov eax, [r12 + HARR_LEN]   ; entries = min(keys, vals): never read past either array
+    mov edx, [r13 + HARR_LEN]
+    cmp eax, edx
+    cmova eax, edx
+    mov [rsp + 8], eax
     ; size = 1 + sum(3*klen + 3*vlen + 2)
     mov r14d, 1
     xor ecx, ecx
 .sz:
-    cmp ecx, [r12 + HARR_LEN]
+    cmp ecx, [rsp + 8]
     jae .alloc
     imul rax, rcx, VAL_SIZE
     mov rdx, [r12 + HARR_DATA]
-    mov rdx, [rdx + rax + VAL_LEN]
-    lea r14, [r14 + rdx * 2 + 2]
-    add r14, rdx
+    call fs_elem
+    lea r14, [r14 + rsi * 2 + 2]
+    add r14, rsi
     mov rdx, [r13 + HARR_DATA]
-    mov rdx, [rdx + rax + VAL_LEN]
-    lea r14, [r14 + rdx * 2]
-    add r14, rdx
+    call fs_elem
+    lea r14, [r14 + rsi * 2]
+    add r14, rsi
     inc ecx
     jmp .sz
 .alloc:
@@ -489,7 +556,7 @@ fs_serialize:
     mov [rsp], rcx
 .loop:
     mov ecx, [rsp]
-    cmp ecx, [r12 + HARR_LEN]
+    cmp ecx, [rsp + 8]
     jae .fin
     test ecx, ecx
     jz .key
@@ -498,8 +565,7 @@ fs_serialize:
 .key:
     imul rax, rcx, VAL_SIZE
     mov rdx, [r12 + HARR_DATA]
-    mov rsi, [rdx + rax + VAL_LEN]
-    mov rdi, [rdx + rax + VAL_DATA]
+    call fs_elem
     lea rdx, [r14 + r15]
     call fs_pct_enc
     add r15, rax
@@ -508,8 +574,7 @@ fs_serialize:
     mov ecx, [rsp]
     imul rax, rcx, VAL_SIZE
     mov rdx, [r13 + HARR_DATA]
-    mov rsi, [rdx + rax + VAL_LEN]
-    mov rdi, [rdx + rax + VAL_DATA]
+    call fs_elem
     lea rdx, [r14 + r15]
     call fs_pct_enc
     add r15, rax
@@ -606,18 +671,24 @@ fs_multipart:
     mov esi, [rsp + 4]
     call fs_harr
     mov r13, rax
+    mov eax, [r12 + HARR_LEN]   ; entries = min(keys, vals): never read past either array
+    mov edx, [r13 + HARR_LEN]
+    cmp eax, edx
+    cmova eax, edx
+    mov [rsp + 56], eax
     mov r15d, 64
     xor ecx, ecx
 .sz:
-    cmp ecx, [r12 + HARR_LEN]
+    cmp ecx, [rsp + 56]
     jae .alloc
     imul rax, rcx, VAL_SIZE
     mov rdx, [r12 + HARR_DATA]
-    mov rdx, [rdx + rax + VAL_LEN]
-    lea r15, [r15 + rdx * 2 + 100]
-    add r15, rdx
+    call fs_elem
+    lea r15, [r15 + rsi * 2 + 100]
+    add r15, rsi
     mov rdx, [r13 + HARR_DATA]
-    add r15, [rdx + rax + VAL_LEN]
+    call fs_elem
+    add r15, rsi
     inc ecx
     jmp .sz
 .alloc:
@@ -632,7 +703,7 @@ fs_multipart:
     mov [rsp + 40], rcx         ; index
 .part:
     mov ecx, [rsp + 40]
-    cmp ecx, [r12 + HARR_LEN]
+    cmp ecx, [rsp + 56]
     jae .close
     ; "--" boundary CRLF? Layout: --B CRLF Content-Disposition... CRLF CRLF value CRLF
     mov word [r15], '--'
@@ -651,8 +722,7 @@ fs_multipart:
     mov ecx, [rsp + 40]
     imul rax, rcx, VAL_SIZE
     mov rdx, [r12 + HARR_DATA]
-    mov rsi, [rdx + rax + VAL_LEN]
-    mov rdi, [rdx + rax + VAL_DATA]
+    call fs_elem
     ; name: escape '"' -> %22, CR -> %0D, LF -> %0A
     xor ecx, ecx
 .nm:
@@ -688,9 +758,10 @@ fs_multipart:
     add r15, fs_cd2_len
     mov ecx, [rsp + 40]
     imul rax, rcx, VAL_SIZE
-    mov rcx, [r13 + HARR_DATA]
-    mov rdx, [rcx + rax + VAL_LEN]
-    mov rsi, [rcx + rax + VAL_DATA]
+    mov rdx, [r13 + HARR_DATA]
+    call fs_elem
+    mov rdx, rsi
+    mov rsi, rdi
     mov rdi, r15
     push rdx
     call mem_copy
@@ -1005,12 +1076,10 @@ forms_urlsp_method:
     jb .done
     mov rdi, rbx
     mov esi, r14d
-    lea rdx, [r12 + PF_ARGS]
-    call fs_push_val
-    mov rdi, rbx
-    mov esi, r15d
-    lea rdx, [r12 + PF_ARGS + VAL_SIZE]
-    call fs_push_val
+    mov edx, r15d
+    lea rcx, [r12 + PF_ARGS]
+    lea r8, [r12 + PF_ARGS + VAL_SIZE]
+    call fs_push_kv
     jmp .done
 
 .get:
@@ -1041,15 +1110,18 @@ forms_urlsp_method:
 .set:
     cmp qword [r12 + PF_ARGC], 2
     jb .done
+    ; page JS (toString) runs in both conversions: do them first, then look the key up and store
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    lea rdx, [rsp]
+    call fs_str_val
+    cmp qword [rsp + VAL_DATA], 0
+    je .done
     FS_KEY
     FS_FIND_KEY 0
     test eax, eax
     js .set_new
     mov [rsp + 40], eax
-    mov rdi, rbx
-    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
-    lea rdx, [rsp]
-    call fs_str_val
     mov rdi, rbx
     mov esi, r15d
     mov edx, [rsp + 40]
@@ -1065,15 +1137,18 @@ forms_urlsp_method:
     mov [rsp + 44], eax
     FS_REMOVE_PAIR
     jmp .set_dups
-.set_new:
+.set_new:                       ; the converted key and value are strings now: no JS runs in fs_push_kv
+    mov dword [rsp + 64 + VAL_TYPE], JVT_STR
+    mov rax, [rsp + 24]
+    mov [rsp + 64 + VAL_DATA], rax
+    mov rax, [rsp + 32]
+    mov [rsp + 64 + VAL_LEN], rax
     mov rdi, rbx
     mov esi, r14d
-    lea rdx, [r12 + PF_ARGS]
-    call fs_push_val
-    mov rdi, rbx
-    mov esi, r15d
-    lea rdx, [r12 + PF_ARGS + VAL_SIZE]
-    call fs_push_val
+    mov edx, r15d
+    lea rcx, [rsp + 64]
+    mov r8, rsp
+    call fs_push_kv
     jmp .done
 
 .delete:
@@ -3288,19 +3363,33 @@ forms_xhr_set_header:
     ret
 
 ; forms_xhr_get_ct(rdi=vm, esi=xhr obj id) -> rax = Content-Type C string or 0
+; "__ct" is an ordinary property that page JS can write, so it is checked like a header value
+; (no CR / LF / NUL, 1..200 bytes) and copied to a NUL-terminated arena string.
 forms_xhr_get_ct:
-    sub rsp, 40
+    push rbx
+    sub rsp, 32
+    mov rbx, rdi
     lea r8, [rsp]
     lea rdx, [rel fs_k_ct]
     mov ecx, 4
     call vm_hobj_get
-    xor ecx, ecx
     test eax, eax
-    jz .ret
+    jz .none
     cmp dword [rsp + VAL_TYPE], JVT_STR
-    jne .ret
-    mov rcx, [rsp + VAL_DATA]
+    jne .none
+    mov rdi, [rsp + VAL_DATA]
+    mov rsi, [rsp + VAL_LEN]
+    call fs_ct_ok
+    test eax, eax
+    jz .none
+    mov rdi, rbx
+    mov rsi, [rsp + VAL_DATA]
+    mov rdx, [rsp + VAL_LEN]
+    call vm_arena_strdup
+    jmp .ret
+.none:
+    xor eax, eax
 .ret:
-    mov rax, rcx
-    add rsp, 40
+    add rsp, 32
+    pop rbx
     ret

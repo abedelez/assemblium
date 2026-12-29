@@ -2,6 +2,8 @@
 """JS forms regression tests, driven over MCP (no display needed).
 
   python3 tests/test_js_forms.py submit [BIN]    form.submit / requestSubmit / button click
+  python3 tests/test_js_forms.py reentrant [BIN] toString() inside append()/set() keeps keys and values in step
+  python3 tests/test_js_forms.py ctype [BIN]     xhr.__ct with CR/LF/NUL or a huge value is ignored
   python3 tests/test_js_forms.py formdata [BIN]  FormData, URLSearchParams, fetch/XHR bodies,
                                                  select / form.elements properties
 A local server logs every request (method, path, Content-Type, body).
@@ -29,6 +31,7 @@ document.getElementById('p').addEventListener('submit', function (e) { window.su
 </script></body></html>"""
 
 LOG = []
+HDRS = []  # parsed request headers, parallel to LOG
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -36,6 +39,7 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
         LOG.append((self.command, self.path, self.headers.get("Content-Type"), body))
+        HDRS.append(self.headers)
         out = PAGE if self.path.startswith("/formpage") else b"<html><body>ok</body></html>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -158,8 +162,62 @@ def test_formdata(binary):
         srv.shutdown()
 
 
+def test_reentrant(binary):
+    """toString()/valueOf() run page JS in the middle of append()/set(): the key and value arrays must stay in step."""
+    srv = start()
+    c = session(binary, srv.server_address[1])
+    try:
+        # serializing from inside the conversion used to read the values array past its end
+        for cls in ("URLSearchParams", "FormData"):
+            expect(cls + " toString in toString", ev(c, "var f=new %s();for(var i=0;i<8;i++)f.append('k'+i,'v'+i);"
+                   "var s;f.append('z',{toString:function(){s=f.toString();return 'v'}});s.length+' '+f.get('z')" % cls), "47 v")
+        # stale data of a deleted entry must not show up
+        expect("no stale value", ev(c, "var f=new URLSearchParams();f.append('a','SECRETSECRET');f.delete('a');var s;"
+               "f.append('k',{toString:function(){s=f.toString();return 'v'}});s+'|'+f.toString()"), "|k=v")
+        # deleting entries inside the conversion
+        expect("delete in toString", ev(c, "var f=new URLSearchParams('a=1&b=2');f.append('c',{toString:function(){f.delete('a');f.delete('c');return 'v'}});"
+               "f.toString()+' '+f.getAll('c').join()+' '+f.get('b')"), "b=2&c=v v 2")
+        expect("set in toString", ev(c, "var f=new URLSearchParams('a=1');f.set('a',{toString:function(){f.delete('a');return 'v'}});f.toString()"), "a=v")
+        # multipart body of a FormData that is sent from inside the conversion
+        base = len(LOG)
+        ev(c, "var f=new FormData();for(var i=0;i<8;i++)f.append('k'+i,'v'+i);"
+              "f.append('z',{toString:function(){var x=new XMLHttpRequest();x.open('POST','/re',false);x.send(f);return 'v'}});1")
+        r = wait_log(base + 1)
+        assert r and r[3].count(b"Content-Disposition") == 8, r
+        expect("alive", ev(c, "1+1"), "2")
+    finally:
+        c.terminate()
+        srv.shutdown()
+
+
+def test_ctype(binary):
+    """xhr.__ct is a script-writable property: a bad value must never reach the request headers."""
+    srv = start()
+    c = session(binary, srv.server_address[1])
+    try:
+        want = "text/plain;charset=UTF-8"
+        n = len(LOG)
+        for name, val in (("crlf", '"text/plain\\r\\nX-Injected: 1"'),
+                          ("long", '(function(){var s="abcdefgh";for(var i=0;i<15;i++)s=s+s;return s})()'),
+                          ("lf", '"text/plain\\nX-Injected: 1"'),
+                          ("nul", '"text/plain\\u0000x"')):
+            ev(c, f"var x=new XMLHttpRequest();x.open('POST','/ct_{name}',false);x.__ct={val};x.send('hi');1")
+            n += 1
+            r = wait_log(n)
+            assert r and r[1] == "/ct_" + name, (name, r)
+            expect(name + " Content-Type", r[2], want)
+            assert HDRS[n - 1].get("X-Injected") is None, (name, dict(HDRS[n - 1]))
+        ev(c, "var x=new XMLHttpRequest();x.open('POST','/ct_ok',false);x.__ct='application/json';x.send('{}');1")
+        r = wait_log(n + 1)
+        expect("valid __ct kept", r and r[2], "application/json")
+        expect("alive", ev(c, "1+1"), "2")
+    finally:
+        c.terminate()
+        srv.shutdown()
+
+
 if __name__ == "__main__":
     kind = sys.argv[1]
     binary = sys.argv[2] if len(sys.argv) > 2 else "./assemblium"
-    {"submit": test_submit, "formdata": test_formdata}[kind](binary)
+    {"submit": test_submit, "formdata": test_formdata, "reentrant": test_reentrant, "ctype": test_ctype}[kind](binary)
     print("PASS", kind)

@@ -4,7 +4,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-extern str_len, g_http_post_ctype
+extern str_len, g_http_post_ctype, http_post_ctype_len
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, str_find_substr_ci, u64_to_dec, dec_to_i64
 extern inflate_gzip, inflate_zlib, inflate_raw
@@ -1581,8 +1581,9 @@ h2_fetch_multi:
     ; 6. If POST: content-type + content-length
     cmp dword [r13 + H2REQ_METHOD], HTTP_POST
     jne .hdrs_ready
-    cmp qword [rel g_http_post_ctype], 0
-    jne .h2_ct_custom
+    call http_post_ctype_len
+    test rax, rax
+    jnz .h2_ct_custom
     lea rsi, [rel h2_post_ctype_hdr]
     mov edx, h2_post_ctype_hdr_len
     call mem_copy
