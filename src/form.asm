@@ -12,7 +12,8 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, str_eq_ci, url_encode, url_res
 extern dom_get_attr, dom_get_text_content
 extern browser_navigate, browser_navigate_ex
 
-global browser_submit_form
+global browser_submit_form, form_radio_select
+extern dom_set_attr
 
 ; ctx fields
 %define C_BUF       0           ; qword: output buffer
@@ -55,6 +56,10 @@ s_submit:       db "submit"
 s_image:        db "image"
 s_button:       db "button"
 s_reset:        db "reset"
+s_checkbox:     db "checkbox"
+s_radio:        db "radio"
+s_checked:      db "checked"
+s_on:           db "on"
 s_empty:        db 0
 
 section .text
@@ -560,6 +565,16 @@ browser_submit_form:
     call fm_type_is
     test eax, eax
     jnz .walk
+    lea rdx, [rel s_checkbox]
+    mov ecx, 8
+    call fm_type_is
+    test eax, eax
+    jnz .i_check
+    lea rdx, [rel s_radio]
+    mov ecx, 5
+    call fm_type_is
+    test eax, eax
+    jnz .i_check
 .i_text:
     mov rsi, [r14 + NODE_INPUT_BUF]
     test rsi, rsi
@@ -569,6 +584,29 @@ browser_submit_form:
     jmp .walk
 .i_attr:
     call fm_emit_value_attr
+    jmp .walk
+.i_check:
+    ; only checked boxes are sent; without a value attribute the value is "on"
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_checked]
+    mov ecx, 7
+    call fm_attr
+    test eax, eax
+    jz .walk
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    call fm_attr
+    test eax, eax
+    jnz .i_chk_emit
+    lea rdx, [rel s_on]
+    mov ecx, 2
+.i_chk_emit:
+    mov rsi, rdx
+    mov rdx, rcx
+    call fm_emit
     jmp .walk
 .i_submit:
     mov eax, [r15 + C_NODE]
@@ -707,5 +745,186 @@ fm_emit_value_attr:
     mov rsi, rdx
     mov rdx, rcx
     call fm_emit
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_form_of(rdi=doc, esi=node) -> eax = nearest <form> ancestor or -1
+; ----------------------------------------------------------------------------
+fm_form_of:
+    mov rcx, [rdi + DOC_NODES_PTR]
+.up:
+    movsxd rax, esi
+    shl rax, 7
+    mov esi, [rcx + rax + NODE_PARENT]
+    test esi, esi
+    js .none
+    movsxd rax, esi
+    shl rax, 7
+    cmp dword [rcx + rax + NODE_TAG_ID], TAG_FORM
+    jne .up
+    mov eax, esi
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_uncheck(rdi=doc, esi=node): remove the "checked" attribute.
+; ----------------------------------------------------------------------------
+fm_uncheck:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, esi
+    shl rcx, 7
+    lea r12, [rax + rcx + NODE_FIRST_ATTR]      ; link to patch
+.lp:
+    mov r13d, [r12]
+    test r13d, r13d
+    js .ret
+    mov rax, [rbx + DOC_ATTRS_PTR]
+    movsxd rcx, r13d
+    shl rcx, 5
+    add rax, rcx
+    push rax
+    mov rdi, [rax + ATTR_NAME_PTR]
+    mov esi, [rax + ATTR_NAME_LEN]
+    lea rdx, [rel s_checked]
+    mov ecx, 7
+    call str_eq_ci
+    pop rcx
+    test eax, eax
+    jnz .unlink
+    lea r12, [rcx + ATTR_NEXT]
+    jmp .lp
+.unlink:
+    mov eax, [rcx + ATTR_NEXT]
+    mov [r12], eax
+    mov dword [rbx + DOC_DIRTY], 1
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; form_radio_select(rdi=doc, esi=node): check a radio button and uncheck the
+; other radios of its group (same name, same form owner).
+; ----------------------------------------------------------------------------
+form_radio_select:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [0]=name ptr [8]=name len [16]=cur
+    mov r12, rdi
+    mov r13d, esi
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .set
+    test rcx, rcx
+    jz .set
+    mov [rsp], rdx
+    mov [rsp + 8], rcx
+    mov rdi, r12
+    mov esi, r13d
+    call fm_form_of
+    mov r14d, eax               ; form owner of the clicked radio
+    mov eax, r13d                ; climb to the root of the tree
+.top:
+    movsxd rcx, eax
+    shl rcx, 7
+    add rcx, [r12 + DOC_NODES_PTR]
+    mov ecx, [rcx + NODE_PARENT]
+    test ecx, ecx
+    js .top_done
+    mov eax, ecx
+    jmp .top
+.top_done:
+    mov r15d, eax               ; root
+    mov [rsp + 16], eax
+.walk:
+    mov rdi, r12
+    mov esi, [rsp + 16]
+    mov edx, r15d
+    call fm_next
+    test eax, eax
+    js .set
+    mov [rsp + 16], eax
+    cmp eax, r13d
+    je .walk
+    movsxd rbx, eax
+    shl rbx, 7
+    add rbx, [r12 + DOC_NODES_PTR]
+    cmp dword [rbx + NODE_TYPE], NODE_ELEMENT
+    jne .walk
+    cmp dword [rbx + NODE_TAG_ID], TAG_INPUT
+    jne .walk
+    mov rdi, r12
+    mov esi, [rsp + 16]
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .walk
+    mov rdi, rdx
+    mov rsi, rcx
+    lea rdx, [rel s_radio]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .walk
+    mov rdi, r12
+    mov esi, [rsp + 16]
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .walk
+    mov rdi, rdx
+    mov rsi, rcx
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    call str_eq_ci
+    test eax, eax
+    jz .walk
+    mov rdi, r12
+    mov esi, [rsp + 16]
+    call fm_form_of
+    cmp eax, r14d
+    jne .walk
+    mov rdi, r12
+    mov esi, [rsp + 16]
+    call fm_uncheck
+    jmp .walk
+.set:
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_checked]
+    mov ecx, 7
+    call fm_attr
+    test eax, eax
+    jnz .ret
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_checked]
+    mov ecx, 7
+    lea r8, [rel s_checked]
+    mov r9d, 7
+    call dom_set_attr
+.ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     pop rbx
     ret

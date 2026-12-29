@@ -177,8 +177,55 @@ x</textarea><textarea name=b></textarea><textarea name=c>
     assert log[0][3] == want, (log, want)
 
 
+# ---------------------------------------------------------------- stage 2 --
+FORM2 = """<!doctype html><html><body>
+<form method=%s action=/p>
+<input name=q>
+<input type=checkbox name=c1 value=yes>
+<input type=checkbox name=c2 value=yes checked>
+<input type=checkbox name=c3>
+<input type=checkbox name=c4 checked>
+<input type=radio name=r value=1><input type=radio name=r value=2 checked><input type=radio name=r value=3>
+<input type=radio name=s value=a><input type=radio name=s value=b>
+<input type=submit name=go value=Go>
+</form>
+<form method=%s action=/p2>
+<input type=radio name=r value=other checked>
+<input type=submit name=go2 value=Go2>
+</form>
+</body></html>"""
+
+
+def test_form_unchecked_radio(binary):
+    # unchecked checkbox/radio are not sent; checked checkbox without value is "on"
+    log = run_page(binary, FORM2 % ("post", "post"), [typ("input[name=q]", "hello"),
+                                                      click("input[name=go]")])
+    want = enc([("q", "hello"), ("c2", "yes"), ("c4", "on"), ("r", "2"), ("go", "Go")])
+    assert log[0][3] == want, (log, want)
+    # GET: same rule in the query string
+    log = run_page(binary, FORM2 % ("get", "get"), [typ("input[name=q]", "hello"),
+                                                    click("input[name=go]")])
+    assert log[0][1] == "/p?" + enc([("q", "hello"), ("c2", "yes"), ("c4", "on"), ("r", "2"),
+                                     ("go", "Go")]).decode(), log
+    # clicking a radio clears the others of the group; other forms are untouched
+    steps = [click("input[value='1']"), click("input[name=s][value=a]"),
+             click("input[name=c1]"), click("input[name=c2]"), click("input[name=go]")]
+    log = run_page(binary, FORM2 % ("post", "post"), steps)
+    want = enc([("q", ""), ("c1", "yes"), ("c4", "on"), ("r", "1"), ("s", "a"), ("go", "Go")])
+    assert log[0][3] == want, (log, want)
+    # clicking the same radio again keeps it checked; clicking another moves the group
+    steps = [click("input[value='3']"), click("input[value='3']"), click("input[name=go]")]
+    log = run_page(binary, FORM2 % ("post", "post"), steps)
+    assert b"r=3&" in log[0][3] and b"r=2" not in log[0][3] and b"r=1" not in log[0][3], log
+    # the second form keeps its own radio of the same name
+    steps = [click("input[value='1']"), click("input[name=go2]")]
+    log = run_page(binary, FORM2 % ("post", "post"), steps)
+    assert log[0][1] == "/p2" and log[0][3] == enc([("r", "other"), ("go2", "Go2")]), log
+
+
 TESTS = {
     "test_form_textarea_select": test_form_textarea_select,
+    "test_form_unchecked_radio": test_form_unchecked_radio,
 }
 
 if __name__ == "__main__":

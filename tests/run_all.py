@@ -832,6 +832,10 @@ def test_form_textarea_select():
     subprocess.run([sys.executable, "-I", "tests/test_forms.py", BIN, "test_form_textarea_select"], check=True)
 
 
+def test_form_unchecked_radio():
+    subprocess.run([sys.executable, "-I", "tests/test_forms.py", BIN, "test_form_unchecked_radio"], check=True)
+
+
 def test_v10_scraping_net():
     subprocess.run([sys.executable, "tests/test_scraping_net.py"], check=True)
 
@@ -877,6 +881,7 @@ if __name__ == "__main__":
     test_v10_agent_cdp()
     test_v10_mcp_actions()
     test_form_textarea_select()
+    test_form_unchecked_radio()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
     print("=== ALL TESTS PASSED ===")
