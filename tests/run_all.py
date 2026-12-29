@@ -924,9 +924,11 @@ def test_rtl_direction():
         ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
         # A neutral between Latin text and RTL text takes the base direction.
         ("colon after Latin", f'<p dir="rtl" style="text-align:left">abc: {A}</p>', f"<p>{A} :abc</p>"),
-        # Inline boxes run right to left too: bold + plain swap places.
-        ("inline order", '<p dir="rtl" style="text-align:left"><b>one</b> two</p>',
-         '<p><span>two</span> <b>one</b></p>'),
+        # Inline boxes: an RTL box and an LTR box swap places; Latin boxes keep their reading order.
+        ("inline order mixed", f'<p dir="rtl" style="text-align:left"><b>{A}</b> two</p>',
+         f'<p><span>two</span> <b>{A}</b></p>'),
+        ("inline order latin", '<p dir="rtl" style="text-align:left"><b>one</b> two</p>',
+         '<p><b>one</b> two</p>'),
     ]
     with tempfile.TemporaryDirectory() as td:
         for i, (name, a_html, b_html) in enumerate(cases):
@@ -940,6 +942,60 @@ def test_rtl_direction():
     print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid, start/end/left/right, inheritance, inline order)")
 
 
+def test_bidi_auto_and_lang():
+    """dir=auto and unicode-bidi:plaintext take the direction from the first strong letter; :lang() matches.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    A = "\u0633\u0644\u0627\u0645"          # Arabic-script word
+
+    def shot(td, name, body, css=""):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;background:#fff;font-size:30px}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "560", "--height", "130", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    pt = ".pt{unicode-bidi:plaintext;text-align:start}"
+    lang = ":lang(fa){background:#cfc}"
+    blue = ' style="background:#cfc"'
+    cases = [
+        ("dir=auto rtl", "", f'<p dir="auto">{A} abc</p>', f'<p dir="rtl">{A} abc</p>'),
+        ("dir=auto ltr", "", f'<p dir="auto">abc {A}</p>', "<p>abc " + A + "</p>"),
+        ("dir=auto digits first", "", f'<p dir="auto">12 {A} abc</p>', f'<p dir="rtl">12 {A} abc</p>'),
+        ("dir=auto no letters", "", '<p dir="auto">123</p>', "<p>123</p>"),
+        ("dir=auto inherited by text of child", "", f'<p dir="auto"><b>{A}</b> abc</p>', f'<p dir="rtl"><b>{A}</b> abc</p>'),
+        ("plaintext rtl", pt, f'<p class="pt">{A} abc</p>', f'<p dir="rtl">{A} abc</p>'),
+        ("plaintext ltr", pt, f'<p class="pt">abc {A}</p>', f"<p>abc {A}</p>"),
+        ("plaintext on inline in block", pt, f'<h3 class="pt"><a class="pt" href="#">{A} abc</a></h3>',
+         f'<h3 dir="rtl"><a href="#">{A} abc</a></h3>'),
+        ("plaintext, text-align:left stays left", ".pt{unicode-bidi:plaintext;text-align:left}",
+         f'<p class="pt">{A}</p>', f'<p dir="rtl" style="text-align:left">{A}</p>'),
+        ("lang match", lang, '<p lang="fa">abc</p>', f"<p{blue}>abc</p>"),
+        ("lang prefix", lang, '<p lang="fa-IR">abc</p>', f"<p{blue}>abc</p>"),
+        ("lang inherited", lang, '<div lang="fa"><p>abc</p></div>', f"<div{blue}><p>abc</p></div>"),
+        ("lang closest wins", lang, '<div lang="fa"><p lang="en">abc</p></div>', f"<div{blue}><p>abc</p></div>"),
+        ("lang other", lang, '<p lang="en">abc</p>', "<p>abc</p>"),
+        ("lang no attribute", lang, "<p>abc</p>", "<p>abc</p>"),
+        ("lang longer code is no match", lang, '<p lang="fas">abc</p>', "<p>abc</p>"),
+        ("lang quoted code, any case", ':lang("FA"){background:#cfc}', '<p lang="fa">abc</p>', f"<p{blue}>abc</p>"),
+        ("attribute selector dir=rtl", "[dir=rtl]{background:#cfc}", '<p dir="rtl">abc</p>', f'<p dir="rtl"{blue}>abc</p>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, css, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html, css)
+            b = shot(td, f"b{i}", b_html, css)
+            assert a == b, f"bidi/lang mismatch: {name}"
+        # The cases must differ from each other, so the test is not vacuous.
+        assert shot(td, "x1", f'<p dir="auto">{A}</p>') != shot(td, "x2", f"<p>{A}</p>"), "dir=auto has no effect"
+        assert shot(td, "x3", '<p lang="fa">abc</p>', lang) != shot(td, "x4", "<p>abc</p>", lang), ":lang() has no effect"
+    print(f"[PASS] dir=auto / plaintext / :lang(): {len(cases)} cases match their explicit twins")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -951,6 +1007,7 @@ if __name__ == "__main__":
     test_ttf_svg_gif_grid_find()
     test_persian_shaping()
     test_rtl_direction()
+    test_bidi_auto_and_lang()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

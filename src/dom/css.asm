@@ -8,6 +8,7 @@ extern dom_get_attr, dom_tag_from_name, data_uri_decode
 extern dom_get_shadow_root, dom_get_shadow_host
 extern mem_alloc_pages, mem_free_pages
 extern arena_strdup, arena_alloc, arena_alloc_unaligned, mem_copy, mem_zero
+extern utf8_decode_next, _ttf_bidi_class
 extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u64
 
 ; Reserved slot in DomDoc (bytes 152..255, after DOC_SHADOW_MAP_PTR/DOC_SHADOW_HOST_PTR)
@@ -257,6 +258,9 @@ cp_font_family:     db "font-family", 0
 cp_text_align:      db "text-align", 0
 cp_direction:       db "direction", 0
 cs_attr_dir:        db "dir", 0
+cv_dir_auto:        db "auto", 0
+cp_unicode_bidi:    db "unicode-bidi", 0
+cv_plaintext:       db "plaintext", 0
 cv_rtl:             db "rtl", 0
 cv_ltr:             db "ltr", 0
 cp_text_dec:        db "text-decoration", 0
@@ -554,6 +558,8 @@ cv_ps_is:           db "is", 0
 cv_ps_where:        db "where", 0
 cv_ps_not:          db "not", 0
 cv_ps_has:          db "has", 0
+cv_ps_lang:         db "lang", 0
+cs_attr_lang:       db "lang", 0
 cv_ps_hover:        db "hover", 0
 cv_ps_active:       db "active", 0
 cv_ps_focus:        db "focus", 0
@@ -7043,6 +7049,13 @@ css_parse_inline_prop:
     jnz .do_direction
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_unicode_bidi]
+    mov ecx, 12
+    call str_eq_ci
+    test eax, eax
+    jnz .do_unicode_bidi
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_text_dec]
     mov ecx, 15
     call str_eq_ci
@@ -8504,6 +8517,28 @@ and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
     jz .done
 and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
     or byte [rbx + NODE_STYLE_ALIGN], ALIGN_END
+    jmp .done
+
+.do_unicode_bidi:
+    ; plaintext: base direction of the box comes from its first strong letter.
+    ; Resolved here (the DOM is complete); a later direction declaration still wins.
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_plaintext]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jz .done
+    mov esi, [rel g_css_cur_node]
+    test esi, esi
+    js .done
+    mov eax, esi
+    shl rax, 7
+    mov rdi, rbx
+    sub rdi, rax                ; nodes base = node ptr - idx * 128
+    cmp rbx, [rel g_css_cur_node_ptr]
+    jne .done
+    call css_resolve_auto_dir
     jmp .done
 
 .do_direction:
@@ -18078,6 +18113,23 @@ css_match_compound:
     test eax, eax
     jnz .do_nth_lchild
 
+    ; :lang(code)
+    push r8
+    push r9
+    push r10
+    push r11
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel cv_ps_lang]
+    mov ecx, 4
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .do_lang
+
     ; :nth-of-type(...)
     push r10
     push r11
@@ -18091,6 +18143,70 @@ css_match_compound:
     test eax, eax
     jnz .do_nth_type
     jmp .no
+
+.do_lang:
+    ; :lang(code): nearest lang attribute on the node or an ancestor equals code or starts with "code-".
+    ; shortcut: one code only (no list, no wildcard), no xml:lang or meta language; extend if a page needs it
+    lea rdi, [r12 + r10]
+    mov rsi, r11
+    call trim_ws
+    cmp rdx, 2
+    jb .lang_noq
+    movzx ecx, byte [rax]
+    cmp cl, '"'
+    je .lang_q
+    cmp cl, "'"
+    jne .lang_noq
+.lang_q:
+    cmp cl, [rax + rdx - 1]
+    jne .lang_noq
+    inc rax
+    sub rdx, 2
+.lang_noq:
+    test rdx, rdx
+    jz .no
+    mov [rsp + 64], rax         ; code ptr (unesc_buf is free in pseudo matching)
+    mov [rsp + 72], rdx         ; code len
+    mov rax, [rsp + 16]
+    mov [rsp + 56], rax         ; walking node idx
+.lang_up:
+    mov rsi, [rsp + 56]
+    test esi, esi
+    js .no
+    mov rdi, rbx
+    lea rdx, [rel cs_attr_lang]
+    mov ecx, 4
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jnz .lang_found
+    mov rax, [rbx + DOC_NODES_PTR]
+    mov rcx, [rsp + 56]
+    shl rcx, 7
+    movsxd rdx, dword [rax + rcx + NODE_PARENT]
+    mov [rsp + 56], rdx
+    jmp .lang_up
+.lang_found:
+    mov rcx, [rsp + 72]
+    mov rsi, [rsp + 8]          ; value len
+    cmp rsi, rcx
+    jb .no
+    mov rdi, [rsp + 0]
+    mov rdx, rcx
+    push rsi
+    mov rsi, [rsp + 64 + 8]     ; code ptr (one push below)
+    call str_casecmp
+    pop rsi
+    test rax, rax
+    jnz .no
+    cmp rsi, [rsp + 72]
+    je .parts                   ; exact
+    mov rax, [rsp + 0]
+    mov rcx, [rsp + 72]
+    cmp byte [rax + rcx], '-'
+    jne .no
+    jmp .parts
 
 .do_is_where:
     ; Match if ANY comma-separated selector in [r12+r10..+r11) matches node_idx
@@ -19114,6 +19230,105 @@ _css_build_node_cls_mask:
 ;  - Custom-property pre-pass (--*), normal pass, inline normal, !important pass, inline !important
 ;  - sr-only (overflow:hidden + 1px x 1px) + Acid2 border/min-max-height finalization!
 ; ============================================================================
+; css_resolve_auto_dir(rdi=nodes_base, esi=node_idx)
+; Sets or clears ALIGN_RTL of the node from the first strong letter in its text
+; (UAX #9 rules P2/P3; no strong letter = left-to-right). Used by dir=auto and
+; unicode-bidi:plaintext. Skips <script> and <style>.
+; shortcut: descendants with their own dir attribute are not skipped (spec skips them)
+; ============================================================================
+css_resolve_auto_dir:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12d, esi
+    mov rax, rbx
+    movsxd rcx, esi
+    shl rcx, 7
+    mov r13d, [rax + rcx + NODE_FIRST_CHILD]
+.rad_node:
+    test r13d, r13d
+    js .rad_ltr
+    mov rax, rbx
+    movsxd rcx, r13d
+    shl rcx, 7
+    lea r14, [rax + rcx]
+    cmp dword [r14 + NODE_TYPE], NODE_TEXT
+    je .rad_text
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .rad_next
+    cmp dword [r14 + NODE_TAG_ID], TAG_SCRIPT
+    je .rad_next
+    cmp dword [r14 + NODE_TAG_ID], TAG_STYLE
+    je .rad_next
+    mov eax, [r14 + NODE_FIRST_CHILD]
+    test eax, eax
+    js .rad_next
+    mov r13d, eax
+    jmp .rad_node
+.rad_next:
+    mov eax, [r14 + NODE_NEXT_SIBLING]
+    test eax, eax
+    js .rad_up
+    mov r13d, eax
+    jmp .rad_node
+.rad_up:
+    mov eax, [r14 + NODE_PARENT]
+    test eax, eax
+    js .rad_ltr
+    cmp eax, r12d
+    je .rad_ltr
+    mov r13d, eax
+    mov rdx, rbx
+    movsxd rcx, eax
+    shl rcx, 7
+    lea r14, [rdx + rcx]
+    jmp .rad_next
+.rad_text:
+    mov rax, [r14 + NODE_TEXT_PTR]
+    mov [rsp], rax
+    mov eax, [r14 + NODE_TEXT_LEN]
+    mov [rsp + 8], rax
+.rad_tloop:
+    mov rsi, [rsp + 8]
+    test rsi, rsi
+    jle .rad_next
+    mov rdi, [rsp]
+    call utf8_decode_next
+    mov ecx, edx
+    test ecx, ecx
+    jz .rad_next
+    add [rsp], rcx
+    sub [rsp + 8], rcx
+    mov edi, eax
+    call _ttf_bidi_class
+    cmp eax, 1
+    je .rad_ltr
+    cmp eax, 3
+    jne .rad_tloop
+    mov rax, rbx
+    movsxd rcx, r12d
+    shl rcx, 7
+    or byte [rax + rcx + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .rad_out
+.rad_ltr:
+    mov rax, rbx
+    movsxd rcx, r12d
+    shl rcx, 7
+    and byte [rax + rcx + NODE_STYLE_ALIGN], 0x7F
+.rad_out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 %define CSS_MAX_MATCHED     256
 
 css_style_subtree:
@@ -19340,8 +19555,20 @@ css_style_subtree:
     mov ecx, 3
     call str_eq_ci
     test eax, eax
-    jz .dir_attr_done
+    jz .dir_attr_auto
     and byte [r14 + NODE_STYLE_ALIGN], 0x7F
+    jmp .dir_attr_done
+.dir_attr_auto:
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_dir_auto]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_done
+    mov rdi, [rbx + DOC_NODES_PTR]
+    mov esi, r12d
+    call css_resolve_auto_dir
 .dir_attr_done:
     add rsp, 16
 

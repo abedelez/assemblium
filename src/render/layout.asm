@@ -18,7 +18,7 @@ extern mse_find_by_node, mse_get_video_frame
 extern canvas_find_by_node, canvas_create, canvas_get_info
 extern dom_get_shadow_root, dom_get_shadow_host
 extern css_get_ext
-extern g_ttf_base_rtl
+extern g_ttf_base_rtl, utf8_decode_next, _ttf_bidi_class
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
 %define LFLAG_FIXED         0x40
@@ -531,7 +531,7 @@ lay_mirror_line:
     mov rsi, [r9 + LAY_HITS_PTR]
 .mh_loop:
     cmp r10d, r11d
-    jge .m_ret
+    jge .m_fix
     mov rax, r10
     shl rax, 5
     mov edx, r8d
@@ -540,6 +540,8 @@ lay_mirror_line:
     mov [rsi + rax + HIT_X], edx
     inc r10d
     jmp .mh_loop
+.m_fix:
+    call lay_fix_ltr_groups
 .m_ret:
     pop r11
     pop r10
@@ -549,6 +551,181 @@ lay_mirror_line:
     pop rdx
     pop rcx
     pop rax
+    ret
+
+; ============================================================================
+; Internal helper: lay_fix_ltr_groups(rbx=ctx)
+; Runs after lay_mirror_line. Text items that hold no RTL letter and follow each other
+; form one left-to-right run (UAX #9, rules L1/L2): their order stays logical, so the
+; mirroring is undone inside the span of each such group. A text item without letters
+; takes the class of the item before it.
+; shortcut: classifies whole items; an item that mixes RTL and LTR text counts as RTL
+; Preserves all registers except flags.
+; ============================================================================
+lay_fix_ltr_groups:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 56                 ; [rbp-8]=gx0 [rbp-16]=gx1 [rbp-24]=open [rbp-32]=ptr [rbp-40]=rem [rbp-48]=saw_L
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword [rbp - 24], 0
+    mov r9, [rbx + LCTX_LAY]
+    mov r12d, [rbx + LCTX_LINE_START_I]
+    mov r13d, [r9 + LAY_ITEM_COUNT]
+    mov r14, [r9 + LAY_ITEMS_PTR]
+    mov r15d, 3                 ; class of the previous text item: 1 = LTR, 3 = RTL (base)
+.f_loop:
+    cmp r12d, r13d
+    jge .f_end
+    mov rsi, r12
+    shl rsi, 6
+    add rsi, r14
+    cmp dword [rsi + LITEM_KIND], LKIND_TEXT
+    jne .f_next
+    mov rax, [rsi + LITEM_PTR]
+    mov [rbp - 32], rax
+    mov eax, [rsi + LITEM_LEN]
+    mov [rbp - 40], rax
+    mov dword [rbp - 48], 0
+.f_ch:
+    mov rsi, [rbp - 40]
+    test rsi, rsi
+    jle .f_cls
+    mov rdi, [rbp - 32]
+    call utf8_decode_next
+    mov ecx, edx
+    test ecx, ecx
+    jz .f_cls
+    add [rbp - 32], rcx
+    sub [rbp - 40], rcx
+    mov edi, eax
+    call _ttf_bidi_class
+    cmp eax, 3
+    je .f_rtl
+    test eax, eax
+    jz .f_ch
+    mov dword [rbp - 48], 1     ; letter or number
+    jmp .f_ch
+.f_cls:
+    mov eax, r15d               ; no letters: same class as the item before
+    cmp dword [rbp - 48], 0
+    je .f_have
+    mov eax, 1
+    jmp .f_have
+.f_rtl:
+    mov eax, 3
+.f_have:
+    mov r15d, eax
+    cmp eax, 1
+    jne .f_rclose
+    mov rsi, r12
+    shl rsi, 6
+    add rsi, r14
+    mov ecx, [rsi + LITEM_X]
+    mov edx, ecx
+    add edx, [rsi + LITEM_W]
+    cmp qword [rbp - 24], 0
+    jne .f_ext
+    mov [rbp - 8], ecx
+    mov [rbp - 16], edx
+    mov qword [rbp - 24], 1
+    jmp .f_next
+.f_ext:
+    cmp ecx, [rbp - 8]
+    jge .f_e1
+    mov [rbp - 8], ecx
+.f_e1:
+    cmp edx, [rbp - 16]
+    jle .f_next
+    mov [rbp - 16], edx
+    jmp .f_next
+.f_rclose:
+    call .f_flush
+.f_next:
+    inc r12d
+    jmp .f_loop
+.f_end:
+    call .f_flush
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    mov rsp, rbp
+    pop rbp
+    ret
+
+; Mirror everything inside [gx0, gx1] once more (items and hits of the line), then close the group.
+.f_flush:
+    cmp qword [rbp - 24], 0
+    je .f_fl_ret
+    mov qword [rbp - 24], 0
+    mov r8d, [rbp - 8]
+    add r8d, [rbp - 16]
+    mov r10d, [rbx + LCTX_LINE_START_I]
+.f_fi:
+    cmp r10d, r13d
+    jge .f_fh
+    mov rax, r10
+    shl rax, 6
+    mov ecx, [r14 + rax + LITEM_X]
+    mov edx, ecx
+    add edx, [r14 + rax + LITEM_W]
+    cmp ecx, [rbp - 8]
+    jl .f_fi_n
+    cmp edx, [rbp - 16]
+    jg .f_fi_n
+    mov edx, r8d
+    sub edx, ecx
+    sub edx, [r14 + rax + LITEM_W]
+    mov [r14 + rax + LITEM_X], edx
+.f_fi_n:
+    inc r10d
+    jmp .f_fi
+.f_fh:
+    mov r9, [rbx + LCTX_LAY]
+    mov r10d, [rbx + LCTX_LINE_START_H]
+    mov r11d, [r9 + LAY_HIT_COUNT]
+    mov rsi, [r9 + LAY_HITS_PTR]
+.f_fhl:
+    cmp r10d, r11d
+    jge .f_fl_ret
+    mov rax, r10
+    shl rax, 5
+    mov ecx, [rsi + rax + HIT_X]
+    mov edx, ecx
+    add edx, [rsi + rax + HIT_W]
+    cmp ecx, [rbp - 8]
+    jl .f_fh_n
+    cmp edx, [rbp - 16]
+    jg .f_fh_n
+    mov edx, r8d
+    sub edx, ecx
+    sub edx, [rsi + rax + HIT_W]
+    mov [rsi + rax + HIT_X], edx
+.f_fh_n:
+    inc r10d
+    jmp .f_fhl
+.f_fl_ret:
     ret
 
 ; ============================================================================

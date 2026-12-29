@@ -231,7 +231,7 @@ section .text
 global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
-global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
+global _ttf_bidi_class, g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
 global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
 
