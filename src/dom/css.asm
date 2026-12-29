@@ -308,6 +308,7 @@ cp_gap:             db "gap", 0
 cp_col_gap:         db "column-gap", 0
 cp_row_gap:         db "row-gap", 0
 cp_grid_cols:       db "grid-template-columns", 0
+cp_svg_tab:         db 4, "fill", 6, "stroke", 12, "stroke-width", 12, "fill-opacity", 14, "stroke-opacity", 9, "fill-rule"
 cp_grid_template:   db "grid-template", 0
 cp_grid_areas:      db "grid-template-areas", 0
 cp_grid_area:       db "grid-area", 0
@@ -7897,7 +7898,51 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_clear
-    jmp .done
+    jmp .svg_paint
+
+; SVG paint properties from style rules: kept as short strings for the SVG renderer.
+.svg_paint:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    cmp r15, 23
+    ja .done
+    lea r9, [rel cp_svg_tab]
+    xor r10d, r10d
+.sp_loop:
+    cmp r10d, 6
+    jae .done
+    movzx ecx, byte [r9]
+    cmp rcx, r13
+    jne .sp_next
+    push r9
+    push r10
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [r9 + 1]
+    call str_eq_ci
+    pop r10
+    pop r9
+    test eax, eax
+    jnz .sp_store
+.sp_next:
+    movzx ecx, byte [r9]
+    lea r9, [r9 + rcx + 1]
+    inc r10d
+    jmp .sp_loop
+.sp_store:
+    mov r8, [rel g_css_cur_ext]
+    imul r10d, r10d, 24
+    lea r8, [r8 + r10 + CE_SVG_PROPS]
+    mov [r8], r15b
+    xor ecx, ecx
+.sp_cp:
+    cmp rcx, r15
+    jae .done
+    mov al, [r14 + rcx]
+    mov [r8 + rcx + 1], al
+    inc rcx
+    jmp .sp_cp
 
 ; ---- Property Handlers ----
 .do_color:

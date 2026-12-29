@@ -364,7 +364,8 @@
 %define CE_CLIP_INSET_Y         352     ; dword (clip-path: inset(Ypx ...) top/bottom clip inset)
 %define CE_BG_SIZE_W            356     ; dword (>0 = explicit px, <0 = -(inset_px from 100%))
 %define CE_GRID_TRACKS          368     ; dword count n (0 = none), then 8 dwords: >0 fixed px, <0 = -(weight fr * 100)
-%define CE_SIZE                 408
+%define CE_SVG_PROPS            408     ; 6 entries x 24 B: len byte + value (fill, stroke, stroke-width, fill-opacity, stroke-opacity, fill-rule)
+%define CE_SIZE                 552
 
 ; Pseudo-element box flags (CE_BEF_FLAGS / CE_AFT_FLAGS)
 %define CEPF_ABS                0x01

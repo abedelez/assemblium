@@ -967,6 +967,46 @@ def test_rtl_direction():
     print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, fixed-width blocks, grid tracks, start/end/left/right, inheritance, inline order)")
 
 
+def test_svg_css_paint():
+    """fill, stroke and related properties from style rules paint like the presentation attributes.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    def shot(td, name, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;background:#fff">%s</body>' % body)
+        r = run_cmd([BIN, "--headless", "--width", "240", "--height", "240", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    svg = '<svg width="200" height="200" viewBox="-110 -110 220 220">%s</svg>'
+    cases = [
+        ("inherited from a group", "<style>.g{fill:none;stroke:#000}</style>" + svg % '<g class="g"><circle r="100"/></g>',
+         svg % '<g fill="none" stroke="#000"><circle r="100"/></g>'),
+        ("descendant selector", "<style>svg circle{fill:none;stroke:red}</style>" + svg % '<circle r="100"/>',
+         svg % '<circle r="100" fill="none" stroke="red"/>'),
+        ("stroke width", "<style>.s{fill:none;stroke:#00a;stroke-width:6}</style>" + svg % '<circle class="s" r="80"/>',
+         svg % '<circle r="80" fill="none" stroke="#00a" stroke-width="6"/>'),
+        ("fill opacity", "<style>.f{fill:#fc0;stroke:#06c;stroke-width:4;fill-opacity:.5}</style>" + svg % '<circle class="f" r="80"/>',
+         svg % '<circle r="80" fill="#fc0" stroke="#06c" stroke-width="4" fill-opacity=".5"/>'),
+        ("rule beats attribute", "<style>.e{fill:#e33}</style>" + svg % '<circle class="e" fill="#0a0" r="80"/>',
+         svg % '<circle r="80" fill="#e33"/>'),
+        ("style attribute beats rule", "<style>.e{fill:#e33}</style>" + svg % '<circle class="e" style="fill:#00f" r="80"/>',
+         svg % '<circle r="80" fill="#00f"/>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html)
+            b = shot(td, f"b{i}", b_html)
+            assert a == b, f"SVG CSS paint mismatch: {name}"
+        assert shot(td, "x1", svg % '<circle r="100"/>') != shot(td, "x2", svg % '<circle r="100" fill="none" stroke="red"/>'), \
+            "fill/stroke have no effect"
+    print(f"[PASS] SVG CSS paint: {len(cases)} cases (fill, stroke, stroke-width, fill-opacity, inheritance, cascade order)")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -978,6 +1018,7 @@ if __name__ == "__main__":
     test_ttf_svg_gif_grid_find()
     test_persian_shaping()
     test_rtl_direction()
+    test_svg_css_paint()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
