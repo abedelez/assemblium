@@ -1145,6 +1145,10 @@ def test_emoji_colour():
         _, wh = ink(td, "hand", "\U0001F44D")
         tone, wt = ink(td, "tone", "\U0001F44D\U0001F3FD")
         assert tone > 100 and abs(wt - wh) <= 4, f"skin tone is not one glyph ({wt} px, plain hand {wh} px)"
+        # a text-default symbol with a skin tone is an emoji even without VS16
+        _, wv = ink(td, "peace16", "\u270C\uFE0F")
+        peace, wpc = ink(td, "peace", "\u270C\U0001F3FD")
+        assert peace > 100 and abs(wpc - wv) <= 4, f"symbol + skin tone is not one glyph ({wpc} px, with VS16 {wv} px)"
         # VS16 asks for colour, VS15 for text
         vs16, _ = ink(td, "vs16", "\u2764\uFE0F")
         vs15, _ = ink(td, "vs15", "\u2764\uFE0E")

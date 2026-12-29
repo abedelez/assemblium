@@ -4251,6 +4251,11 @@ _ttf_emoji_pass:
 .bmp:
     cmp esi, 0xFE0F                     ; VS16 makes any emoji colour (and keycaps)
     je .try
+    cmp esi, 0x200D                     ; symbol + joiner: a sequence without VS16
+    je .try
+    lea edx, [rsi - 0x1F3FB]
+    cmp edx, 4                          ; symbol + skin tone modifier
+    jbe .try
     lea edx, [rax - 0x231A]
     cmp edx, (0x2B55 - 0x231A)
     ja .copy
