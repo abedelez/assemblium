@@ -836,6 +836,36 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def _same(a, b, what):
+    assert a.size == b.size and a.tobytes() == b.tobytes(), f"{what}: images differ"
+
+
+def test_grid_minmax_min_function():
+    # repeat(auto-fill, minmax(min(100%, 17rem), 1fr)) must give the same columns as minmax(17rem, 1fr):
+    # the comma inside min() is not the minmax() separator.
+    def page(track):
+        cells = "".join(f'<div style="height:30px;background:#c33">{i}</div>' for i in range(6))
+        return ("<!DOCTYPE html><body style='margin:0'><div style='width:900px;display:grid;gap:10px;"
+                f"grid-template-columns:repeat(auto-fill,{track})'>{cells}</div>")
+    a = _shot_html(page("minmax(17rem,1fr)"), 900, 100)
+    assert a.getpixel((5, 5)) == (204, 51, 51) and a.getpixel((5, 45)) == (204, 51, 51), "reference grid has 2 rows"
+    assert a.getpixel((298, 5)) == (255, 255, 255), "reference grid has a gap"
+    _same(a, _shot_html(page("minmax(min(100%,17rem),1fr)"), 900, 100), "min() inside minmax()")
+    print("[PASS] grid: minmax(min(100%,17rem),1fr) equals minmax(17rem,1fr)")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -874,4 +904,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_grid_minmax_min_function()
     print("=== ALL TESTS PASSED ===")
