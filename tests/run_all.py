@@ -1124,6 +1124,63 @@ def test_font_face_family():
     print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
 
 
+def test_font_face_unicode_range():
+    """@font-face unicode-range: a face serves only the code points of its ranges; a later
+    face wins where ranges overlap; faces beyond 8 per page work and are loaded only when the
+    page shows a code point of their range.
+
+    Uses two DejaVu fonts. Each check compares a page that uses ranges with a reference page
+    that sets the same fonts with plain spans.
+    """
+    d = "file:///usr/share/fonts/truetype/dejavu/"
+    serif, mono = d + "DejaVuSerif.ttf", d + "DejaVuSansMono.ttf"
+
+    def face(fam, url, rng=None):
+        r = f"unicode-range:{rng};" if rng else ""
+        return '@font-face{font-family:%s;src:url(%s) format("truetype");%s}' % (fam, url, r)
+
+    base = face("Fs", serif) + face("Fm", mono) + ".s{font-family:Fs}.m{font-family:Fm}.a{font-family:Fa}"
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;font-size:26px;background:#fff}'
+                    '%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    def spans(text, pick):
+        return "<p>" + "".join('<span class="%s">%s</span>' % (pick(c), c) for c in text) + "</p>"
+
+    text = "Hamburge"
+    with tempfile.TemporaryDirectory() as td:
+        ref = shot(td, "ref", base, spans(text, lambda c: "s" if c == "H" else "m"))
+        plain = shot(td, "plain", base, spans(text, lambda c: "m"))
+        assert ref != plain, "reference pages look the same"
+        body = f'<p class="a">{text}</p>'
+        # 1. ranges, list and wildcard forms
+        for name, r1, r2 in (("range", "U+0041-005A", "U+0061-007A"), ("single", "U+48, U+41-47", "u+61-7a"),
+                             ("wild", "U+4?", "U+6?,U+7?")):
+            got = shot(td, name, base + face("Fa", serif, r1) + face("Fa", mono, r2), body)
+            assert got == ref, f"unicode-range {name}: glyphs not taken from the face of their range"
+        # 2. a later face wins where ranges overlap
+        got = shot(td, "later", base + face("Fa", serif) + face("Fa", mono, "U+0061-007A"), body)
+        assert got == ref, "later face did not win in the overlap"
+        got = shot(td, "later2", base + face("Fa", mono, "U+0061-007A") + face("Fa", serif), body)
+        assert got == shot(td, "allserif", base, f'<p class="s">{text}</p>'), "earlier face won over a later one"
+        # 3. 26 faces (one letter each, alternately serif and mono) with the text on the last 12
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        many = "".join(face("Fa", serif if i % 2 == 0 else mono, "U+%04X" % ord(c)) for i, c in enumerate(letters))
+        t = "OPQRSTUVWXYZ"
+        got = shot(td, "many", base + many, f'<p class="a">{t}</p>')
+        ref = shot(td, "manyref", base, spans(t, lambda c: "s" if letters.index(c) % 2 == 0 else "m"))
+        assert got == ref, "faces beyond the eighth were not used"
+    print("[PASS] @font-face unicode-range (ranges, wildcard, overlap order, 26 faces loaded on demand)")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -1137,6 +1194,7 @@ if __name__ == "__main__":
     test_rtl_direction()
     test_svg_css_paint()
     test_font_face_family()
+    test_font_face_unicode_range()
     test_font_face_external_sheet()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()

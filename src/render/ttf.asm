@@ -19,9 +19,9 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       15
-%define TF_SLOT_WEB0        7           ; web @font-face slots 7..14
-%define TTF_WEB_SLOTS       8
+%define TTF_MAX_FONTS       23
+%define TF_SLOT_WEB0        7           ; web @font-face slots 7..22
+%define TTF_WEB_SLOTS       16
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -198,6 +198,8 @@ g_ttf_style:        resd 1
 g_ttf_load_slot:    resd 1                  ; slot that ttf_load_memory fills (0 = primary)
 g_ttf_web_fam:      resb TTF_WEB_SLOTS      ; family id of each web slot
 g_ttf_web_bold:     resb TTF_WEB_SLOTS      ; 1 if the face is bold
+g_ttf_web_rcnt:     resd TTF_WEB_SLOTS      ; unicode-range pairs of each web slot (0 = all code points)
+g_ttf_web_rptr:     resq TTF_WEB_SLOTS      ; the (lo, hi) dword pairs
 g_ttf_clip_active:  resd 1
 g_ttf_clip_x0:      resd 1
 g_ttf_clip_y0:      resd 1
@@ -991,9 +993,10 @@ ttf_load_memory:
     ret
 
 ; ============================================================================
-; ttf_set_load_slot(edi=slot, esi=family id, edx=bold)
+; ttf_set_load_slot(edi=slot, esi=family id, edx=bold, rcx=unicode-range pairs, r8d=pair count)
 ; Selects the font slot that the next ttf_load_memory fills. For a web slot
-; (TF_SLOT_WEB0..) it also records the family id and the weight of the face.
+; (TF_SLOT_WEB0..) it also records the family id, the weight and the unicode-range of the
+; face (the range arguments are read only for a web slot).
 ; ============================================================================
 ttf_set_load_slot:
     mov [rel g_ttf_load_slot], edi
@@ -1005,6 +1008,10 @@ ttf_set_load_slot:
     mov [rax + rdi], sil
     lea rax, [rel g_ttf_web_bold]
     mov [rax + rdi], dl
+    lea rax, [rel g_ttf_web_rcnt]
+    mov [rax + rdi * 4], r8d
+    lea rax, [rel g_ttf_web_rptr]
+    mov [rax + rdi * 8], rcx
 .r:
     ret
 
@@ -2591,7 +2598,7 @@ _ttf_get_glyph_slot:
     jz .no_web
     push 0                      ; candidate font ptr (any weight)
     push 0                      ; candidate glyph id
-    xor r15d, r15d              ; web slot index
+    mov r15d, TTF_WEB_SLOTS - 1 ; web slot index, last first: a later @font-face wins
 .web_lp:
     lea rcx, [rel g_ttf_web_fam]
     movzx edx, byte [rcx + r15]
@@ -2605,6 +2612,24 @@ _ttf_get_glyph_slot:
     lea rdi, [r14 + rdx]
     cmp dword [rdi + TF_ACTIVE], 0
     je .web_next
+    ; unicode-range: the face serves only the code points of its ranges (none = all)
+    lea rcx, [rel g_ttf_web_rcnt]
+    mov ecx, [rcx + r15 * 4]
+    test ecx, ecx
+    jz .in_range
+    lea rdx, [rel g_ttf_web_rptr]
+    mov rdx, [rdx + r15 * 8]
+.rng_lp:
+    cmp r12d, [rdx]
+    jb .rng_nx
+    cmp r12d, [rdx + 4]
+    jbe .in_range
+.rng_nx:
+    add rdx, 8
+    dec ecx
+    jnz .rng_lp
+    jmp .web_next
+.in_range:
     mov esi, r12d
     push rdi
     sub rsp, 8
@@ -2624,9 +2649,8 @@ _ttf_get_glyph_slot:
     mov [rsp + 8], rdi
     mov [rsp], rax
 .web_next:
-    inc r15d
-    cmp r15d, TTF_WEB_SLOTS
-    jb .web_lp
+    dec r15d
+    jns .web_lp
     mov rdx, [rsp + 8]
     mov rax, [rsp]
     add rsp, 16

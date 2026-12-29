@@ -63,7 +63,8 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_SHADOW_INSET   0x02000000
 %define CEPM_HAS_MASK       0x04000000
 %define CEPM_SERIF          0x08000000
-%define FF_MAX              8
+%define FF_MAX              32
+%define FFR_POOL            8192            ; unicode-range pairs (lo, hi) shared by all faces
 %define FF_STRIDE           256
 %define CEPM_BASIS_ZERO     0x10000000
 %define CEPM_ROTATED        0x20000000
@@ -126,6 +127,10 @@ g_css_sheet_ok:    resd 1                      ; 1 = g_css_sheet_url holds the U
 g_css_sheet_url:   resb URL_SIZE
 alignb 8
 g_ff_tab:           resb (FF_MAX * FF_STRIDE)   ; per face: hash, family id, bold, url_len, url[240]
+g_ff_rs:            resd FF_MAX                 ; per face: first range in g_ffr_pool
+g_ff_rc:            resd FF_MAX                 ; per face: range count (0 = all code points)
+g_ffr_used:         resd 1
+g_ffr_pool:         resq FFR_POOL
 g_grid_area_cnt:    resd 1
 alignb 8
 g_grid_areas:       resb (64 * 24)      ; (dword node_idx, dword pad, qword ptr, qword len)
@@ -398,6 +403,7 @@ cv_ff_family:       db "font-family", 0
 cv_ff_weight:       db "font-weight", 0
 cv_ff_italic:       db "italic", 0
 cv_ff_oblique:      db "oblique", 0
+cv_ff_urange:       db "unicode-range", 0
 cv_at_keyframes:    db "@keyframes", 0
 cv_max_width_c:     db "max-width", 0
 cv_min_width_c:     db "min-width", 0
@@ -861,7 +867,7 @@ section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
 global css_set_sheet_base
-global css_get_ext, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
+global css_get_ext, css_font_face_range, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
 
 ; ============================================================================
 ; css_set_viewport(edi=w, esi=h)
@@ -1076,6 +1082,24 @@ css_font_face_entry:
     shl eax, 8
     lea rdx, [rel g_ff_tab]
     add rax, rdx
+.r:
+    ret
+
+; ============================================================================
+; css_font_face_range(edi=index) -> rax = first (lo, hi) dword pair of the unicode-range of
+; the face, edx = pair count (0 = the face serves all code points). Clobbers rcx.
+; ============================================================================
+css_font_face_range:
+    xor eax, eax
+    xor edx, edx
+    cmp edi, [rel g_ff_count]
+    jae .r
+    lea rcx, [rel g_ff_rc]
+    mov edx, [rcx + rdi * 4]
+    lea rcx, [rel g_ff_rs]
+    mov eax, [rcx + rdi * 4]
+    lea rcx, [rel g_ffr_pool]
+    lea rax, [rcx + rax * 8]
 .r:
     ret
 
@@ -14357,7 +14381,8 @@ css_parse_fontface_body:
     push r13
     push r14
     push r15
-    sub rsp, 16
+    sub rsp, 32                 ; [8] url len, [16] first range (-1: none held), [24] range count
+    mov qword [rsp + 16], -1
     mov r12, rdi
     mov r13, rsi
     cmp dword [rel g_ff_count], FF_MAX
@@ -14442,6 +14467,14 @@ css_parse_fontface_body:
     inc rbx
     jmp .w_ws
 .url:
+    mov eax, [rel g_ffr_used]
+    mov [rsp + 16], rax
+    mov rdi, r12
+    mov rsi, r13
+    call _css_parse_urange
+    test eax, eax
+    js .done                    ; unicode-range present but unusable: skip the face
+    mov [rsp + 24], rax
     xor ebx, ebx
 .scan:
     lea rax, [rbx + 4]
@@ -14523,6 +14556,8 @@ css_parse_fontface_body:
     test eax, eax
     jnz .have_id
     lea eax, [rsi + 1]
+    cmp eax, 15                 ; family id lives in a 4-bit style field
+    ja .rollback
 .have_id:
     mov [rbx], r14d
     mov [rbx + 4], eax
@@ -14537,9 +14572,9 @@ css_parse_fontface_body:
     mov r8d, 240
     call url_resolve
     test rax, rax
-    jle .done
+    jle .rollback
     cmp rax, 239
-    ja .done
+    ja .rollback
     jmp .set_len
 .copy_rel:
     mov rax, [rsp + 8]
@@ -14567,15 +14602,185 @@ css_parse_fontface_body:
     lea rdi, [rbx + 16]
     mov ecx, eax
     repe cmpsb
-    je .done
+    jne .dup_next
+    ; same URL: it is a duplicate only if the unicode-range is the same too
+    mov r11, r10
+    lea rcx, [rel g_ff_tab]
+    sub r11, rcx
+    shr r11, 8                  ; index of the earlier face
+    lea rcx, [rel g_ff_rc]
+    mov edx, [rcx + r11 * 4]
+    cmp rdx, [rsp + 24]
+    jne .dup_next
+    lea rcx, [rel g_ff_rs]
+    mov esi, [rcx + r11 * 4]
+    lea rcx, [rel g_ffr_pool]
+    lea rsi, [rcx + rsi * 8]
+    mov rdi, [rsp + 16]
+    lea rdi, [rcx + rdi * 8]
+    lea ecx, [rdx * 2]
+    repe cmpsd
+    je .rollback
 .dup_next:
     add r10, FF_STRIDE
     dec r9d
     jmp .dup_lp
 .dup_done:
+    mov ecx, [rel g_ff_count]
+    lea rdx, [rel g_ff_rs]
+    mov rax, [rsp + 16]
+    mov [rdx + rcx * 4], eax
+    lea rdx, [rel g_ff_rc]
+    mov rax, [rsp + 24]
+    mov [rdx + rcx * 4], eax
     inc dword [rel g_ff_count]
+    mov qword [rsp + 16], -1    ; the face keeps its ranges
+.rollback:
 .done:
-    add rsp, 16
+    mov rax, [rsp + 16]         ; a dropped face gives its ranges back
+    cmp rax, -1
+    je .out
+    mov [rel g_ffr_used], eax
+.out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _css_parse_urange(rdi=body_ptr, rsi=body_len) -> eax = number of (lo, hi) pairs
+; appended to g_ffr_pool, 0 when the body has no unicode-range, -1 when it has one that gives
+; no usable range. Handles U+X, U+X-Y, U+XX?? and comma lists.
+; ============================================================================
+_css_parse_urange:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    xor r14d, r14d
+    lea rdx, [rel cv_ff_urange]
+    mov ecx, 13
+    call str_find_substr_ci
+    test rax, rax
+    js .none
+    lea rbx, [rax + 13]
+.colon:
+    cmp rbx, r13
+    jae .bad
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .colon
+.tok:
+    cmp rbx, r13
+    jae .end
+    movzx eax, byte [r12 + rbx]
+    cmp al, ';'
+    je .end
+    cmp al, '}'
+    je .end
+    or al, 0x20
+    cmp al, 'u'
+    jne .skip1
+    lea rax, [rbx + 1]
+    cmp rax, r13
+    jae .end
+    cmp byte [r12 + rax], '+'
+    jne .skip1
+    add rbx, 2
+    xor ecx, ecx                ; lo
+    xor r9d, r9d                ; wildcard mask
+    xor edx, edx                ; digit count
+.d1:
+    cmp rbx, r13
+    jae .d1done
+    mov al, [r12 + rbx]
+    cmp al, '?'
+    je .wild
+    test r9d, r9d
+    jnz .d1done                 ; no digit after a wildcard
+    call hex_nibble
+    test eax, eax
+    js .d1done
+    shl ecx, 4
+    or ecx, eax
+    jmp .dig_ok
+.wild:
+    shl ecx, 4
+    shl r9d, 4
+    or r9d, 15
+.dig_ok:
+    inc edx
+    inc rbx
+    jmp .d1
+.d1done:
+    test edx, edx
+    jz .tok
+    cmp edx, 6
+    ja .tok
+    mov esi, ecx
+    or esi, r9d                 ; hi of a wildcard range
+    test r9d, r9d
+    jnz .store
+    cmp rbx, r13
+    jae .store
+    cmp byte [r12 + rbx], '-'
+    jne .store
+    inc rbx
+    xor esi, esi
+    xor edx, edx
+.h2:
+    cmp rbx, r13
+    jae .h2done
+    mov al, [r12 + rbx]
+    call hex_nibble
+    test eax, eax
+    js .h2done
+    shl esi, 4
+    or esi, eax
+    inc edx
+    inc rbx
+    jmp .h2
+.h2done:
+    test edx, edx
+    jz .tok
+    cmp edx, 6
+    ja .tok
+.store:
+    cmp esi, 0x10FFFF
+    ja .tok
+    cmp ecx, esi
+    ja .tok
+    mov eax, [rel g_ffr_used]
+    cmp eax, FFR_POOL
+    jae .tok
+    lea rdi, [rel g_ffr_pool]
+    mov [rdi + rax * 8], ecx
+    mov [rdi + rax * 8 + 4], esi
+    inc eax
+    mov [rel g_ffr_used], eax
+    inc r14d
+    jmp .tok
+.skip1:
+    inc rbx
+    jmp .tok
+.end:
+    test r14d, r14d
+    jz .bad
+    mov eax, r14d
+    jmp .out
+.none:
+    xor eax, eax
+    jmp .out
+.bad:
+    mov eax, -1
+.out:
     pop r15
     pop r14
     pop r13
@@ -20559,6 +20764,7 @@ css_parse_external_sheet:
     mov dword [rel g_layer_count], 0
     mov dword [rel g_import_count], 0
     mov dword [rel g_ff_count], 0
+    mov dword [rel g_ffr_used], 0
 .ext_keep:
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
     mov dword [rel g_css_root_font_px], 16
@@ -20610,6 +20816,7 @@ css_apply_document:
     cmp dword [rbx + DOC_EXT_CSS_COUNT], 0
     jne .keep_ff                ; faces of external sheets were recorded already
     mov dword [rel g_ff_count], 0
+    mov dword [rel g_ffr_used], 0
 .keep_ff:
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0
