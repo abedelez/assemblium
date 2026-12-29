@@ -34,13 +34,17 @@
 %define ROP_SPLIT           7       ; arg1 = first pc, arg2 = second pc
 %define ROP_SAVE            8       ; arg1 = capture slot (0..15)
 %define ROP_MATCH           9       ; accept
+%define ROP_LA_POS          10      ; positive lookahead: arg1 = sub_pc, arg2 = next_pc
+%define ROP_LA_NEG          11      ; negative lookahead: arg1 = sub_pc, arg2 = next_pc
+%define ROP_WB              12      ; \b word boundary
+%define ROP_NWB             13      ; \B non-word boundary
 
 %define RE_MAX_INSNS        256
 %define RE_MAX_CLASSES      32
 %define RE_MAX_GROUPS       8
 %define RE_CAP_SLOTS        16      ; 8 groups * 2 (start, end)
-%define RE_BT_MAX           128
-%define RE_STEP_BUDGET      100000
+%define RE_BT_MAX           2048
+%define RE_STEP_BUDGET      1000000
 
 ; Backtrack stack entry (72 bytes)
 %define BT_PC               0       ; dword
@@ -63,13 +67,14 @@
 %define RC_CAPS             64      ; 16 * 4 = 64 bytes (64..127)
 %define RC_INSNS            128     ; 256 * 8 = 2048 bytes (128..2175)
 %define RC_CLASSES          2176    ; 32 * 32 = 1024 bytes (2176..3199)
-%define RC_BT               3200    ; 128 * 72 = 9216 bytes (3200..12415)
-%define RC_SIZE             12416
+%define RC_SIZE             3200
 
 section .bss
 alignb 8
 g_regex_last_grp_cnt:   resd 1
 g_regex_last_caps:      resd RE_CAP_SLOTS
+alignb 16
+g_regex_bt:             resb RE_BT_MAX * BT_SIZE
 
 section .text
 
@@ -152,11 +157,16 @@ re_shift_insns:
     jbe .sh_done
     dec ecx
     mov rax, [rbx + RC_INSNS + rcx*8]
-    ; Adjust targets inside shifted instruction if JMP or SPLIT
+    ; Adjust targets inside shifted instruction if JMP, SPLIT, LA_POS, or LA_NEG
     cmp al, ROP_JMP
     je .adj1
     cmp al, ROP_SPLIT
+    je .adj2
+    cmp al, ROP_LA_POS
+    je .adj2
+    cmp al, ROP_LA_NEG
     jne .store
+.adj2:
     movzx edx, word [rbx + RC_INSNS + rcx*8 + 4]
     cmp edx, edi
     jb .adj1
@@ -666,6 +676,12 @@ re_parse_atom:
     movzx r12d, byte [rdx + rax]
     inc dword [rbx + RC_POS]
 
+    ; Check word boundaries \b and \B
+    cmp r12b, 'b'
+    je .esc_wb
+    cmp r12b, 'B'
+    je .esc_nwb
+
     ; Check shorthand classes \d \D \w \W \s \S
     cmp r12b, 'd'
     je .esc_cls
@@ -684,6 +700,20 @@ re_parse_atom:
     call re_decode_esc_char
     movzx edx, al
     mov al, ROP_CHAR
+    xor ecx, ecx
+    call re_emit
+    jmp .done
+
+.esc_wb:
+    mov al, ROP_WB
+    xor edx, edx
+    xor ecx, ecx
+    call re_emit
+    jmp .done
+
+.esc_nwb:
+    mov al, ROP_NWB
+    xor edx, edx
     xor ecx, ecx
     call re_emit
     jmp .done
@@ -712,7 +742,7 @@ re_parse_atom:
     jmp .done
 
 .a_group:
-    ; Check non-capturing (?:...)
+    ; Check non-capturing (?:...), positive lookahead (?=...), negative lookahead (?!...)
     mov r12d, -1                ; group_idx (-1 = non-capturing)
     mov eax, [rbx + RC_POS]
     lea ecx, [eax + 1]
@@ -721,10 +751,52 @@ re_parse_atom:
     mov rdx, [rbx + RC_PAT]
     cmp byte [rdx + rax], '?'
     jne .grp_cap
-    cmp byte [rdx + rax + 1], ':'
-    jne .grp_cap
+    movzx ecx, byte [rdx + rax + 1]
+    cmp cl, ':'
+    je .grp_noncap
+    cmp cl, '='
+    je .grp_la_pos
+    cmp cl, '!'
+    je .grp_la_neg
+    jmp .grp_cap
+.grp_noncap:
     add dword [rbx + RC_POS], 2
     jmp .grp_body
+.grp_la_pos:
+    mov r13d, ROP_LA_POS
+    jmp .grp_la_emit
+.grp_la_neg:
+    mov r13d, ROP_LA_NEG
+.grp_la_emit:
+    add dword [rbx + RC_POS], 2
+    mov eax, r13d
+    xor edx, edx
+    xor ecx, ecx
+    call re_emit                ; eax = la_pc
+    test eax, eax
+    js .done
+    mov r12d, eax               ; la_pc
+    mov r13d, [rbx + RC_INSN_CNT] ; sub_pc
+    call re_parse_alt
+    cmp dword [rbx + RC_ERR], 0
+    jne .done
+    ; Consume matching ')'
+    mov eax, [rbx + RC_POS]
+    cmp eax, [rbx + RC_PAT_LEN]
+    jae .grp_la_m
+    mov rdx, [rbx + RC_PAT]
+    cmp byte [rdx + rax], ')'
+    jne .grp_la_m
+    inc dword [rbx + RC_POS]
+.grp_la_m:
+    mov al, ROP_MATCH
+    xor edx, edx
+    xor ecx, ecx
+    call re_emit
+    mov eax, [rbx + RC_INSN_CNT] ; next_pc
+    mov [rbx + RC_INSNS + r12*8 + 2], r13w
+    mov [rbx + RC_INSNS + r12*8 + 4], ax
+    jmp .done
 .grp_cap:
     mov eax, [rbx + RC_GRP_CNT]
     cmp eax, RE_MAX_GROUPS
@@ -987,15 +1059,29 @@ re_exec_at:
     jmp .init_c
 
 .start:
-    xor r12d, r12d              ; pc = 0
+    xor esi, esi                ; start_pc = 0
+    mov dword [rbx + RC_BT_SP], 0
+    call re_exec_sub
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; Internal: re_exec_sub(rbx=ctx, edi=start_sp, esi=start_pc) -> eax (1 matched, 0 no)
+; Preserves outer backtrack stack entries via base_bt saved on stack!
+re_exec_sub:
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov eax, [rbx + RC_BT_SP]
+    push rax                    ; [rsp] = base_bt
+    mov r12d, esi               ; pc = start_pc
     mov r13d, edi               ; sp = start_sp
     mov r14, [rbx + RC_STR]     ; str_ptr
     mov r15d, [rbx + RC_STR_LEN] ; str_len
-    mov dword [rbx + RC_BT_SP], 0
-    mov ebp, RE_STEP_BUDGET     ; wait: don't clobber rbp! Use stack local or r11d?
-    ; Wait: keep rbp untouched! We can store steps in [rsp-8] or push/pop a local.
-    ; Let's save rbp and use ebp as step counter!
-    push rbp
     mov ebp, RE_STEP_BUDGET
 
 .step:
@@ -1023,7 +1109,88 @@ re_exec_at:
     je .op_save
     cmp al, ROP_MATCH
     je .matched
+    cmp al, ROP_LA_POS
+    je .op_la_pos
+    cmp al, ROP_LA_NEG
+    je .op_la_neg
+    cmp al, ROP_WB
+    je .op_wb
+    cmp al, ROP_NWB
+    je .op_nwb
     jmp .backtrack
+
+.op_wb:
+    call .calc_wb
+    test eax, eax
+    jz .backtrack
+    inc r12d
+    jmp .step
+
+.op_nwb:
+    call .calc_wb
+    test eax, eax
+    jnz .backtrack
+    inc r12d
+    jmp .step
+
+.calc_wb:
+    xor ecx, ecx
+    test r13d, r13d
+    jz .cw_r
+    movzx eax, byte [r14 + r13 - 1]
+    call .is_wch
+    mov ecx, eax
+.cw_r:
+    xor edx, edx
+    cmp r13d, r15d
+    jae .cw_xor
+    movzx eax, byte [r14 + r13]
+    call .is_wch
+    mov edx, eax
+.cw_xor:
+    mov eax, ecx
+    xor eax, edx
+    ret
+
+.is_wch:
+    cmp al, '_'
+    je .iw_y
+    cmp al, '0'
+    jb .iw_n
+    cmp al, '9'
+    jbe .iw_y
+    cmp al, 'A'
+    jb .iw_n
+    cmp al, 'Z'
+    jbe .iw_y
+    cmp al, 'a'
+    jb .iw_n
+    cmp al, 'z'
+    jbe .iw_y
+.iw_n:
+    xor eax, eax
+    ret
+.iw_y:
+    mov eax, 1
+    ret
+
+.op_la_pos:
+    mov edi, r13d
+    movzx esi, word [rbx + RC_INSNS + r12*8 + 2]
+    call re_exec_sub
+    test eax, eax
+    jz .backtrack
+    movzx r12d, word [rbx + RC_INSNS + r12*8 + 4]
+    jmp .step
+
+.op_la_neg:
+    mov edi, r13d
+    movzx esi, word [rbx + RC_INSNS + r12*8 + 2]
+    call re_exec_sub
+    test eax, eax
+    jnz .backtrack
+    movzx r12d, word [rbx + RC_INSNS + r12*8 + 4]
+    jmp .step
 
 .op_char:
     cmp r13d, r15d
@@ -1124,9 +1291,10 @@ re_exec_at:
     jz .push_bt
     dec ecx
     imul r8, rcx, BT_SIZE
-    cmp [rbx + RC_BT + r8 + BT_PC], edx
+    lea r9, [rel g_regex_bt]
+    cmp [r9 + r8 + BT_PC], edx
     jne .push_bt
-    cmp [rbx + RC_BT + r8 + BT_SP], r13d
+    cmp [r9 + r8 + BT_SP], r13d
     jne .push_bt
     ; Zero-width cycle detected -> take exit branch directly
     mov r12d, edx
@@ -1138,7 +1306,8 @@ re_exec_at:
     jae .take_primary
     inc dword [rbx + RC_BT_SP]
     imul r8, rcx, BT_SIZE
-    lea r9, [rbx + RC_BT + r8]
+    lea r9, [rel g_regex_bt]
+    add r9, r8
     mov [r9 + BT_PC], edx
     mov [r9 + BT_SP], r13d
     ; Snapshot 64 bytes of capture slots
@@ -1156,12 +1325,13 @@ re_exec_at:
 
 .backtrack:
     mov ecx, [rbx + RC_BT_SP]
-    test ecx, ecx
-    jz .no_match
+    cmp ecx, [rsp]
+    jbe .no_match
     dec ecx
     mov [rbx + RC_BT_SP], ecx
     imul r8, rcx, BT_SIZE
-    lea r9, [rbx + RC_BT + r8]
+    lea r9, [rel g_regex_bt]
+    add r9, r8
     mov r12d, [r9 + BT_PC]
     mov r13d, [r9 + BT_SP]
     xor r10d, r10d
@@ -1179,6 +1349,8 @@ re_exec_at:
 .no_match:
     xor eax, eax
 .ret:
+    pop rcx                     ; restore base_bt
+    mov [rbx + RC_BT_SP], ecx
     pop rbp
     pop r15
     pop r14

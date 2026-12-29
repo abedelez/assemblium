@@ -67,6 +67,7 @@ def ensure_rel_objs():
         ("dom/css.o", "src/dom/css.asm"),
         ("render/fb.o", "src/render/fb.asm"),
         ("render/font.o", "src/render/font.asm"),
+        ("net/inflate.o", "src/net/inflate.asm"),
         ("render/ttf.o", "src/render/ttf.asm"),
         ("js/jit.o", "src/js/jit.asm"),
     ]

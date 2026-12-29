@@ -2540,6 +2540,31 @@ html_parse_fragment:
     mov rax, -1
     ret
 
+; Helper: dom_is_in_doc(rdi=doc_ptr, esi=node_idx) -> eax = 1 if attached to root 0, else 0
+dom_is_in_doc:
+    mov r8, [rdi + DOC_NODES_PTR]
+    mov r9d, [rdi + DOC_NODE_COUNT]
+    mov edx, esi
+    mov ecx, 256
+.l:
+    test edx, edx
+    jz .yes
+    js .no
+    cmp edx, r9d
+    jae .no
+    dec ecx
+    jz .no
+    movsxd rax, edx
+    shl rax, 7
+    mov edx, [r8 + rax + NODE_PARENT]
+    jmp .l
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
 ; ============================================================================
 ; dom_get_by_id(rdi=doc_ptr, rsi=id_ptr, rdx=id_len) -> rax = node_idx or -1
 ; ============================================================================
@@ -2563,6 +2588,11 @@ dom_get_by_id:
     shl rcx, 7
     cmp dword [rax + rcx + NODE_TYPE], NODE_ELEMENT
     jne .next
+    mov rdi, rbx
+    mov esi, r15d
+    call dom_is_in_doc
+    test eax, eax
+    jz .next
     mov rdi, rbx
     mov esi, r15d
     lea rdx, [rel s_attr_id]
@@ -2704,8 +2734,13 @@ dom_node_matches_simple:
     jne .no
 
     xor r15, r15                ; pos = 0
-    ; Optional leading tag (if first char is not '.', '#', '[', ':')
+    ; Optional leading tag or universal '*' (if first char is not '.', '#', '[', ':')
     movzx eax, byte [r12]
+    cmp al, '*'
+    jne .not_star
+    inc r15
+    jmp .parts
+.not_star:
     cmp al, '.'
     je .parts
     cmp al, '#'
@@ -3202,6 +3237,11 @@ dom_query_selector_all:
     jae .done
     mov rdi, rbx
     mov esi, r15d
+    call dom_is_in_doc
+    test eax, eax
+    jz .next
+    mov rdi, rbx
+    mov esi, r15d
     mov rdx, r12
     mov rcx, r13
     call dom_node_matches_simple
@@ -3337,6 +3377,8 @@ dom_set_text_content:
     mov rax, [rbx + DOC_NODES_PTR]
     movsxd rcx, r12d
     shl rcx, 7
+    cmp dword [rax + rcx + NODE_TYPE], NODE_TEXT
+    je .set_leaf_text
     mov dword [rax + rcx + NODE_FIRST_CHILD], -1
     mov dword [rax + rcx + NODE_LAST_CHILD], -1
 
@@ -3362,6 +3404,27 @@ dom_set_text_content:
     shl rax, 7
     mov [rcx + rax + NODE_TEXT_PTR], r13
     mov [rcx + rax + NODE_TEXT_LEN], r14d
+    jmp .dirty
+
+.set_leaf_text:
+    test r14, r14
+    jz .set_leaf_empty
+    lea rdi, [rbx + DOC_ARENA]
+    mov rsi, r13
+    mov rdx, r14
+    call arena_strdup
+    test rax, rax
+    jz .err
+    mov r13, rax
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    mov [rax + rcx + NODE_TEXT_PTR], r13
+    mov [rax + rcx + NODE_TEXT_LEN], r14d
+    jmp .dirty
+.set_leaf_empty:
+    mov qword [rax + rcx + NODE_TEXT_PTR], 0
+    mov dword [rax + rcx + NODE_TEXT_LEN], 0
 
 .dirty:
     mov dword [rbx + DOC_DIRTY], 1
@@ -3468,6 +3531,8 @@ outer_walk:
     cmp eax, NODE_TEXT
     je .ser_text
     cmp eax, NODE_DOCUMENT
+    je .ser_children_only
+    cmp eax, 5                  ; NODE_FRAGMENT
     je .ser_children_only
 
     ; Element: resolve tag name

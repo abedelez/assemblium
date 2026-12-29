@@ -49,7 +49,7 @@ extern tls_write, tls_read
 %define DT_ENT_SIZE             16
 
 %define H2_BODY_INIT_CAP        65536       ; 64 KB initial per-stream body buffer
-%define H2_BODY_MAX_CAP         (4 * 1024 * 1024)
+%define H2_BODY_MAX_CAP         (32 * 1024 * 1024)
 %define H2_MAX_STREAMS          32
 
 ; Per-stream state array entry (16 bytes)
@@ -197,12 +197,15 @@ h2_settings_ack:
     db 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00
 
 ; Pre-encoded static request HPACK headers (literal without indexing, raw strings):
-;   user-agent (58):      0x0F, 0x2B, 39, "Assemblium/0.2 (Linux x86_64; Pure ASM)"
+;   user-agent (58):      0x0F, 0x2B, len=119 (<127)
 ;   accept (19):          0x0F, 0x04, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
 ;   accept-encoding (16): 0x0F, 0x01, 8,  "br, gzip"
 ;   accept-language (17): 0x0F, 0x02, 14, "en-US,en;q=0.9"
 h2_static_req_hdrs:
-    db 0x0F, 0x2B, 39, "Assemblium/0.2 (Linux x86_64; Pure ASM)"
+    db 0x0F, 0x2B, (h2_ua_end - h2_ua_str)
+h2_ua_str:
+    db "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Assemblium/0.11.0"
+h2_ua_end:
     db 0x0F, 0x04, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     db 0x0F, 0x01, 8,  "br, gzip"
     db 0x0F, 0x02, 14, "en-US,en;q=0.9"

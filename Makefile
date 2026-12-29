@@ -148,7 +148,7 @@ macos: assemblium-macos-x64
 
 assemblium-macos-x64: $(MACOS_OBJS)
 	$(LD) $(MACOS_LD_FLAGS) -o $@ $^
-	$(STRIP) -x $@ 2>/dev/null || true
+	$(STRIP) $@ 2>/dev/null || $(STRIP) -x $@ 2>/dev/null || true
 	codesign -s - --force --entitlements macos/entitlements.plist $@
 
 verify: assemblium

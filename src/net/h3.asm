@@ -19,7 +19,7 @@ extern quic_is_cert_verified, quic_is_pq, quic_get_hs_us, quic_close
 extern http_cookie_set, http_cookie_get
 
 %define H3_INIT_CAP     (256 * 1024)
-%define H3_MAX_CAP      (4 * 1024 * 1024)
+%define H3_MAX_CAP      (32 * 1024 * 1024)
 %define H3_KV_CAP       4096
 
 ; Decoded header classification tags
@@ -39,12 +39,15 @@ h3_ctrl_stream_blob:
 H3_CTRL_STREAM_LEN equ $ - h3_ctrl_stream_blob
 
 ; Pre-encoded QPACK static request headers (Literal Field Line With Name Reference, T=1):
-;   user-agent (95 = 15+80):      0x5F, 0x50, len=39, "Assemblium/0.4 (Linux x86_64; Pure ASM)"
+;   user-agent (95 = 15+80):      0x5F, 0x50, len=119 (<127)
 ;   accept (29 = 15+14):          0x5F, 0x0E, len=49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
 ;   accept-encoding (31 = 15+16): 0x5F, 0x10, len=8,  "br, gzip"
 ;   accept-language (72 = 15+57): 0x5F, 0x39, len=14, "en-US,en;q=0.9"
 h3_qpack_static_req:
-    db 0x5F, 0x50, 39, "Assemblium/0.4 (Linux x86_64; Pure ASM)"
+    db 0x5F, 0x50, (h3_ua_end - h3_ua_str)
+h3_ua_str:
+    db "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Assemblium/0.11.0"
+h3_ua_end:
     db 0x5F, 0x0E, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     db 0x5F, 0x10, 8,  "br, gzip"
     db 0x5F, 0x39, 14, "en-US,en;q=0.9"

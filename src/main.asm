@@ -27,7 +27,7 @@ extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
-extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
+extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used, g_js_trace
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
 extern cli_render_markdown, cli_render_markdown_ex, cli_render_text, cli_render_links
@@ -165,6 +165,7 @@ opt_blk_media:  db "--block-media", 0
 opt_wait_for:   db "--wait-for", 0
 opt_wait_idle:  db "--wait-network-idle", 0
 opt_no_sandbox: db "--no-sandbox", 0
+opt_trace_js:   db "--trace-js", 0
 
 str_iso_ok:     db "ISOLATION_TEST_PASS: 2 isolated renderers (Landlock+seccomp+memfd), Tab 0 ud2 crash caught, Tab 1 alive", 10, 0
 str_iso_fail:   db "ISOLATION_TEST_FAIL", 10, 0
@@ -1117,9 +1118,18 @@ assemblium_main:
     lea rsi, [rel opt_no_sandbox]
     call str_cmp
     test rax, rax
-    jnz .chk_url
+    jnz .chk_trace_js
     mov dword [rel g_opt_no_sbx], 1
     mov dword [rel g_state + BS_NO_SANDBOX], 1
+    jmp .arg_next
+
+.chk_trace_js:
+    mov rdi, r15
+    lea rsi, [rel opt_trace_js]
+    call str_cmp
+    test rax, rax
+    jnz .chk_url
+    mov dword [rel g_js_trace], 1
     jmp .arg_next
 
 .chk_url:

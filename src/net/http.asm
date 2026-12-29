@@ -35,7 +35,7 @@ str_http11:         db " HTTP/1.1", 13, 10, "Host: "
 str_http11_len      equ $ - str_http11
 str_ua_hdr:         db 13, 10, "User-Agent: "
 str_ua_hdr_len      equ $ - str_ua_hdr
-str_default_ua:     db "Assemblium/0.10.1 (Linux x86_64; Pure ASM)"
+str_default_ua:     db "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Assemblium/0.11.0"
 str_default_ua_len  equ $ - str_default_ua
 str_std_hdrs_rest:
     db 13, 10
@@ -125,7 +125,7 @@ ctype_png:          db "image/png"
 ctype_html:         db "text/html"
 
 %define HTTP_INIT_CAP       (256 * 1024)
-%define HTTP_MAX_CAP        (4 * 1024 * 1024)
+%define HTTP_MAX_CAP        (32 * 1024 * 1024)
 %define HTTP_MAX_REDIR      8
 
 %define HFL_REUSED          0x01
