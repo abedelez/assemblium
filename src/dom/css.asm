@@ -255,6 +255,10 @@ cp_font_weight:     db "font-weight", 0
 cp_font_style:      db "font-style", 0
 cp_font_family:     db "font-family", 0
 cp_text_align:      db "text-align", 0
+cp_direction:       db "direction", 0
+cs_attr_dir:        db "dir", 0
+cv_rtl:             db "rtl", 0
+cv_ltr:             db "ltr", 0
 cp_text_dec:        db "text-decoration", 0
 cp_text_dec_line:   db "text-decoration-line", 0
 cp_text_transform:  db "text-transform", 0
@@ -304,6 +308,7 @@ cp_gap:             db "gap", 0
 cp_col_gap:         db "column-gap", 0
 cp_row_gap:         db "row-gap", 0
 cp_grid_cols:       db "grid-template-columns", 0
+cp_svg_tab:         db 4, "fill", 6, "stroke", 12, "stroke-width", 12, "fill-opacity", 14, "stroke-opacity", 9, "fill-rule"
 cp_grid_template:   db "grid-template", 0
 cp_grid_areas:      db "grid-template-areas", 0
 cp_grid_area:       db "grid-area", 0
@@ -4512,6 +4517,282 @@ css_parse_length:
 ; ============================================================================
 ; Internal: css_parse_dim_px(rdi=ptr, rsi=len) -> eax = px (clamped 0..4096)
 ; ============================================================================
+; ----------------------------------------------------------------------------
+; pgt_val(rdi=text, rsi=len) -> eax = track value, 0 = unsupported
+;   "<n>fr" -> -(n * 100) (0.01fr steps), a length -> px (1..4096)
+; ----------------------------------------------------------------------------
+pgt_val:
+    test rsi, rsi
+    jz .pv_bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    jbe .pv_start
+    cmp byte [rdi], '.'
+    jne .pv_bad
+.pv_start:
+    cmp byte [rdi + rsi - 1], '%'
+    je .pv_bad
+    cmp rsi, 3
+    jb .pv_px
+    movzx eax, byte [rdi + rsi - 2]
+    or al, 0x20
+    cmp al, 'f'
+    jne .pv_px
+    movzx eax, byte [rdi + rsi - 1]
+    or al, 0x20
+    cmp al, 'r'
+    jne .pv_px
+    lea r10, [rsi - 2]          ; number length
+    xor eax, eax
+    xor ecx, ecx
+.pv_ip:
+    cmp rcx, r10
+    jae .pv_ipd
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_ipd
+    imul eax, eax, 10
+    add eax, edx
+    inc rcx
+    jmp .pv_ip
+.pv_ipd:
+    imul eax, eax, 100
+    cmp rcx, r10
+    jae .pv_wdone
+    cmp byte [rdi + rcx], '.'
+    jne .pv_wdone
+    inc rcx
+    mov r9d, 10
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    imul edx, r9d
+    add eax, edx
+    mov r9d, 1                  ; first decimal digit x10, second x1
+    inc rcx
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    add eax, edx
+.pv_wdone:
+    test eax, eax
+    jle .pv_bad
+    cmp eax, 10000
+    jle .pv_wneg
+    mov eax, 10000
+.pv_wneg:
+    neg eax
+    ret
+.pv_px:
+    sub rsp, 8
+    call css_parse_dim_px
+    add rsp, 8
+    cmp eax, 1
+    jl .pv_bad
+    cmp eax, 4096
+    jg .pv_bad
+    ret
+.pv_bad:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; css_parse_grid_tracks(rdi=text, rsi=len, rdx=CssExt*)
+; Fills CE_GRID_TRACKS when every track is "<n>fr", a length, or minmax(a, <n>fr|length),
+; there are at most 8 tracks, one of them is flexible, and the sizes are not all 1fr.
+; Anything else leaves the count 0 (equal columns, as before). Preserves all registers.
+; ----------------------------------------------------------------------------
+css_parse_grid_tracks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rbp, rsp
+    sub rsp, 48
+    test rdx, rdx
+    jz .pg_ret
+    mov dword [rdx + CE_GRID_TRACKS], 0
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor ebx, ebx                ; track count
+    xor r15d, r15d              ; text index
+.pg_skip:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ' '
+    ja .pg_tok
+    inc r15
+    jmp .pg_skip
+.pg_tok:
+    cmp byte [r12 + r15], '['
+    jne .pg_scan
+.pg_name:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ']'
+    je .pg_name_end
+    inc r15
+    jmp .pg_name
+.pg_name_end:
+    inc r15
+    jmp .pg_skip
+.pg_scan:
+    mov rcx, r15                ; token start
+    xor edx, edx                ; paren depth
+.pg_sc:
+    cmp r15, r13
+    jae .pg_have
+    movzx eax, byte [r12 + r15]
+    cmp al, '('
+    jne .pg_sc_cp
+    inc edx
+    jmp .pg_sc_n
+.pg_sc_cp:
+    cmp al, ')'
+    jne .pg_sc_ws
+    test edx, edx
+    jz .pg_sc_n
+    dec edx
+    jmp .pg_sc_n
+.pg_sc_ws:
+    test edx, edx
+    jnz .pg_sc_n
+    cmp al, ' '
+    jbe .pg_have
+.pg_sc_n:
+    inc r15
+    jmp .pg_sc
+.pg_have:
+    cmp ebx, 8
+    jae .pg_fail
+    lea rdi, [r12 + rcx]        ; token ptr
+    mov rsi, r15
+    sub rsi, rcx                ; token len
+    cmp rsi, 8
+    jb .pg_plain
+    push rdi
+    push rsi
+    lea rsi, [rel cv_minmax_lp]
+    mov edx, 7
+    call str_casecmp
+    pop rsi
+    pop rdi
+    test rax, rax
+    jnz .pg_plain
+    cmp byte [rdi + rsi - 1], ')'
+    jne .pg_fail
+    ; arg2 = text after the first ',' up to the closing ')'
+    xor ecx, ecx
+.pg_comma:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ','
+    je .pg_arg2
+    inc rcx
+    jmp .pg_comma
+.pg_arg2:
+    inc rcx
+.pg_a2sp:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ' '
+    ja .pg_a2go
+    inc rcx
+    jmp .pg_a2sp
+.pg_a2go:
+    add rdi, rcx
+    sub rsi, rcx
+    dec rsi                     ; drop ')'
+.pg_a2tr:
+    test rsi, rsi
+    jz .pg_fail
+    cmp byte [rdi + rsi - 1], ' '
+    ja .pg_plain
+    dec rsi
+    jmp .pg_a2tr
+.pg_plain:
+    call pgt_val
+    test eax, eax
+    jz .pg_fail
+    mov [rsp + rbx * 4], eax
+    inc ebx
+    jmp .pg_skip
+.pg_done:
+    test ebx, ebx
+    jz .pg_ret
+    xor ecx, ecx                ; i
+    xor esi, esi                ; has_fr
+    xor edi, edi                ; interesting (a fixed track or weight != 1fr)
+.pg_chk:
+    cmp ecx, ebx
+    jge .pg_chk_done
+    mov eax, [rsp + rcx * 4]
+    test eax, eax
+    jg .pg_fixed
+    mov esi, 1
+    cmp eax, -100
+    je .pg_chk_n
+.pg_fixed:
+    mov edi, 1
+.pg_chk_n:
+    inc ecx
+    jmp .pg_chk
+.pg_chk_done:
+    test esi, esi
+    jz .pg_ret
+    test edi, edi
+    jz .pg_ret
+    xor ecx, ecx
+.pg_copy:
+    cmp ecx, ebx
+    jge .pg_copy_done
+    mov eax, [rsp + rcx * 4]
+    mov [r14 + CE_GRID_TRACKS + 4 + rcx * 4], eax
+    inc ecx
+    jmp .pg_copy
+.pg_copy_done:
+    mov [r14 + CE_GRID_TRACKS], ebx
+    jmp .pg_ret
+.pg_fail:
+    mov dword [r14 + CE_GRID_TRACKS], 0
+.pg_ret:
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+
 css_parse_dim_px:
     call css_parse_signed_length
     test rax, rax
@@ -7032,6 +7313,13 @@ css_parse_inline_prop:
     jnz .do_text_align
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_direction]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_direction
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_text_dec]
     mov ecx, 15
     call str_eq_ci
@@ -7610,7 +7898,51 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_clear
-    jmp .done
+    jmp .svg_paint
+
+; SVG paint properties from style rules: kept as short strings for the SVG renderer.
+.svg_paint:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    cmp r15, 23
+    ja .done
+    lea r9, [rel cp_svg_tab]
+    xor r10d, r10d
+.sp_loop:
+    cmp r10d, 6
+    jae .done
+    movzx ecx, byte [r9]
+    cmp rcx, r13
+    jne .sp_next
+    push r9
+    push r10
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [r9 + 1]
+    call str_eq_ci
+    pop r10
+    pop r9
+    test eax, eax
+    jnz .sp_store
+.sp_next:
+    movzx ecx, byte [r9]
+    lea r9, [r9 + rcx + 1]
+    inc r10d
+    jmp .sp_loop
+.sp_store:
+    mov r8, [rel g_css_cur_ext]
+    imul r10d, r10d, 24
+    lea r8, [r8 + r10 + CE_SVG_PROPS]
+    mov [r8], r15b
+    xor ecx, ecx
+.sp_cp:
+    cmp rcx, r15
+    jae .done
+    mov al, [r14 + rcx]
+    mov [r8 + rcx + 1], al
+    inc rcx
+    jmp .sp_cp
 
 ; ---- Property Handlers ----
 .do_color:
@@ -8447,7 +8779,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_r
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .done
 .ta_r:
     mov rdi, r14
@@ -8457,7 +8790,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_l
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
     jmp .done
 .ta_l:
     mov rdi, r14
@@ -8466,8 +8800,52 @@ css_parse_inline_prop:
     mov ecx, 4
     call str_eq_ci
     test eax, eax
+    jz .ta_s
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+    jmp .done
+.ta_s:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_start]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .ta_e
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_START
+    jmp .done
+.ta_e:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_end]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
     jz .done
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_END
+    jmp .done
+
+.do_direction:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_ltr
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .done
+.dir_ltr:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .done
+    and byte [rbx + NODE_STYLE_ALIGN], 0x7F
     jmp .done
 
 .do_text_dec:
@@ -9915,6 +10293,7 @@ css_parse_inline_prop:
     test r8, r8
     jz .gc_chk_rep
     mov dword [r8 + CE_GRID_COL0_PX], 0
+    mov dword [r8 + CE_GRID_TRACKS], 0
 .gc_chk_rep:
     cmp r15, 8
     jb .gc_tokens
@@ -10082,6 +10461,16 @@ css_parse_inline_prop:
     inc rcx
     jmp .gc_loop
 .gc_chk_col0:
+    push rax
+    push rsi
+    push rdi
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rel g_css_cur_ext]
+    call css_parse_grid_tracks
+    pop rdi
+    pop rsi
+    pop rax
     cmp rax, 2
     jb .gc_store
     test rsi, rsi
@@ -12634,6 +13023,16 @@ css_extract_content:
 ; Supports multi-rule merging, content: none clearing, position: absolute offsets,
 ; inline-block rotated border separators, and styled empty content: "" boxes!
 ; ============================================================================
+; Frame of css_apply_pseudo_decls: a temporary node + extras, then the saved values. Derived from
+; CE_SIZE so that growing CssExt cannot overlap the slots.
+%define PSD_HOST        (NODE_SIZE + CE_SIZE)
+%define PSD_PSEUDO      (PSD_HOST + 8)
+%define PSD_DECL_PTR    (PSD_HOST + 16)
+%define PSD_DECL_LEN    (PSD_HOST + 24)
+%define PSD_SAVED_EXT   (PSD_HOST + 32)
+%define PSD_CONTENT     (PSD_HOST + 40)
+%define PSD_FRAME       (PSD_HOST + 56)
+
 css_apply_pseudo_decls:
     push rbp
     mov rbp, rsp
@@ -12642,13 +13041,11 @@ css_apply_pseudo_decls:
     push r13
     push r14
     push r15
-    sub rsp, 552                ; [rsp+0..127]=tmp_node(128), [rsp+128..495]=tmp_ext(368),
-                                ; [rsp+496]=host_ext, [rsp+504]=pseudo, [rsp+512]=decl_ptr,
-                                ; [rsp+520]=decl_len, [rsp+528]=saved_cur_ext, [rsp+536]=content_res
-    mov [rsp + 496], rsi
-    mov [rsp + 504], edx
-    mov [rsp + 512], rcx
-    mov [rsp + 520], r8
+    sub rsp, PSD_FRAME          ; [rsp+0..127]=tmp_node, [rsp+128 .. PSD_HOST)=tmp_ext(CE_SIZE), then the PSD_* slots
+    mov [rsp + PSD_HOST], rsi
+    mov [rsp + PSD_PSEUDO], edx
+    mov [rsp + PSD_DECL_PTR], rcx
+    mov [rsp + PSD_DECL_LEN], r8
     mov r12, rdi
     mov r13, rsi
     test r13, r13
@@ -12663,15 +13060,15 @@ css_apply_pseudo_decls:
     lea rdx, [r13 + CE_AFTER_PTR]
     lea rcx, [r13 + CE_AFTER_LEN]
 .ex_go:
-    mov rdi, [rsp + 512]
-    mov rsi, [rsp + 520]
+    mov rdi, [rsp + PSD_DECL_PTR]
+    mov rsi, [rsp + PSD_DECL_LEN]
     call css_extract_content
-    mov [rsp + 536], eax
+    mov [rsp + PSD_CONTENT], eax
     cmp eax, 2
     jne .chk_has_cnt
 
     ; content: none / normal -> completely clear this pseudo-element!
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .clr_aft
     mov qword [r13 + CE_BEFORE_PTR], 0
     mov dword [r13 + CE_BEFORE_LEN], 0
@@ -12694,7 +13091,7 @@ css_apply_pseudo_decls:
     jmp .done
 
 .chk_has_cnt:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .chc_aft
     lea r15, [r13 + CE_BEF_FLAGS]
     jmp .chc_chk
@@ -12703,12 +13100,12 @@ css_apply_pseudo_decls:
 .chc_chk:
     ; Always apply & merge pseudo declarations even if content: "" arrives in a later rule!
     ; (e.g. Rule 1 sets display: inline-block; Rule 2 sets content: ""; border-right: ...!)
-    cmp dword [rsp + 536], 1
+    cmp dword [rsp + PSD_CONTENT], 1
     jne .run_decls
     or dword [r15], CEPF_HAS_CONTENT
 
 .run_decls:
-    ; Zero tmp_node (128) + tmp_ext (368) = 496 bytes (safely below [rsp+496]!)
+    ; Zero tmp_node (128) + tmp_ext (CE_SIZE) = PSD_HOST bytes (the slots above are not touched)
     mov rdi, rsp
     mov esi, NODE_SIZE + CE_SIZE
     call mem_zero
@@ -12719,17 +13116,17 @@ css_apply_pseudo_decls:
     mov byte [rsp + NODE_STYLE_DISPLAY], 0xFF   ; sentinel: display not set by this rule
 
     mov rax, [rel g_css_cur_ext]
-    mov [rsp + 528], rax
+    mov [rsp + PSD_SAVED_EXT], rax
     lea rax, [rsp + NODE_SIZE]
     mov [rel g_css_cur_ext], rax
 
     mov rdi, rsp
-    mov rsi, [rsp + 512]
-    mov rdx, [rsp + 520]
+    mov rsi, [rsp + PSD_DECL_PTR]
+    mov rdx, [rsp + PSD_DECL_LEN]
     mov ecx, 2
     call css_apply_decls_mode
 
-    mov rax, [rsp + 528]
+    mov rax, [rsp + PSD_SAVED_EXT]
     mov [rel g_css_cur_ext], rax
 
     lea r14, [rsp + NODE_SIZE]
@@ -12752,7 +13149,7 @@ css_apply_pseudo_decls:
     jmp .ps_zero
 
 .ps_merge:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .dst_aft
     lea r15, [r13 + CE_BEF_BT_W]
     lea rbx, [r13 + CE_BEF_FLAGS]
@@ -12873,7 +13270,7 @@ css_apply_pseudo_decls:
     or eax, [r15 + 12]
     or eax, [r15 + 32]
     jz .done
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .mk_aft
     or dword [r13 + CE_POS_MASK], CEPM_BEF_BOX
     jmp .done
@@ -12881,7 +13278,7 @@ css_apply_pseudo_decls:
     or dword [r13 + CE_POS_MASK], CEPM_AFT_BOX
 
 .done:
-    add rsp, 552
+    add rsp, PSD_FRAME
     pop r15
     pop r14
     pop r13
@@ -18700,7 +19097,8 @@ css_apply_ua_defaults:
     jmp .done
 
 .ua_table:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_START
     jmp .chk_hidden_attr
 
 .ua_none:
@@ -18925,7 +19323,8 @@ css_apply_ua_defaults:
     jmp .chk_hidden_attr
 
 .ua_center:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .chk_hidden_attr
 
 .ua_list:
@@ -19124,7 +19523,7 @@ css_style_subtree:
     mov byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
     mov byte [r14 + NODE_STYLE_WEIGHT], 0
     mov byte [r14 + NODE_STYLE_ITALIC], 0
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_LEFT
+    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_START
     mov byte [r14 + NODE_STYLE_SCALE], 1
     mov byte [r14 + NODE_STYLE_FLAGS], 0
     mov byte [r14 + NODE_STYLE_FLEX_DIR], 0
@@ -19253,6 +19652,38 @@ css_style_subtree:
     ; NODE_ELEMENT
     cmp qword [rsp + 16], 1
     je .force_hidden
+
+    ; The dir attribute sets the base direction before author CSS runs, so CSS direction wins
+    sub rsp, 16
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel cs_attr_dir]
+    mov ecx, 3
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .dir_attr_done
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_ltr
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .dir_attr_done
+.dir_attr_ltr:
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_done
+    and byte [r14 + NODE_STYLE_ALIGN], 0x7F
+.dir_attr_done:
+    add rsp, 16
 
     ; 2. Apply HTML5 UA defaults (includes [hidden], <template>, <dialog>, <code>/<pre> SFLAG_MONO)
     mov rdi, rbx
@@ -19512,7 +19943,8 @@ css_style_subtree:
     call str_eq_ci
     test eax, eax
     jz .after_leg_attrs
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
 .after_leg_attrs:
     add rsp, 16
 
