@@ -26,7 +26,7 @@ extern sys_nanosleep, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, arena_alloc
 extern str_len, str_eq, str_eq_ci, str_find_substr, u64_to_dec, i64_to_dec, dec_to_i64
 extern url_resolve
-extern browser_navigate, browser_submit_form
+extern browser_navigate, browser_submit_form, browser_js_nav_poll
 extern cli_render_markdown, cli_render_links
 extern fb_resize, layout_build, layout_paint
 extern png_encode, base64_encode
@@ -2705,6 +2705,8 @@ mcp_serve_loop:
     mov rdx, rbp                ; line_ptr
     mov rcx, r15                ; line_len
     call mcp_dispatch_line
+    mov rdi, r12
+    call browser_js_nav_poll    ; a form submitted by script runs after the reply
     jmp .scan_nl
 
 .need_read:
@@ -2749,6 +2751,8 @@ mcp_serve_loop:
     mov rdx, rbp
     mov rcx, r15
     call mcp_dispatch_line
+    mov rdi, r12
+    call browser_js_nav_poll
 
 .eof_cleanup:
     mov rdi, r13

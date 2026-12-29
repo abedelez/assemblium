@@ -4,6 +4,8 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+extern g_http_post_ctype
+extern forms_urlsp_method, forms_ctor, forms_urlsp_parse, forms_spread, forms_dom_get, forms_dom_set, forms_reset, forms_encode_body, forms_find_ct
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern arena_strdup
 extern sys_write_all, sys_now_us
@@ -662,6 +664,7 @@ s_jit_bench_fn:     db "assembliumJitBench", 0
 s_log:              db "log", 0
 s_title:            db "title", 0
 s_body:             db "body", 0
+s_fx_headers:       db "headers", 0
 s_getElementById:   db "getElementById", 0
 s_querySelector:    db "querySelector", 0
 s_querySelectorAll: db "querySelectorAll", 0
@@ -1048,6 +1051,8 @@ js_vm_free:
     push r12
     push r13
     mov rbx, rdi
+    call forms_reset            ; a pending form submission belongs to the old page
+    mov rdi, rbx
     mov rdi, rbx
     call js_module_reset
     mov r12, [rbx + DOC_JS_VM_PTR]
@@ -5921,6 +5926,14 @@ js_lval_store:
 
 .st_node_prop:
     mov rdi, rbx
+    mov esi, [r12 + LV_NODE_IDX]
+    mov rdx, [r12 + LV_NAME_PTR]
+    mov rcx, [r12 + LV_NAME_LEN]
+    mov r8, r13
+    call forms_dom_set          ; select.value / selectedIndex, option.selected
+    test eax, eax
+    jnz .done
+    mov rdi, rbx
     mov rsi, r13
     lea rdx, [rsp + 1024]
     lea rcx, [rsp + 1032]
@@ -9171,6 +9184,8 @@ vm_exec_fetch:
     mov qword [rsp + 2408], HTTP_GET
     mov qword [rsp + 2416], 0
     mov qword [rsp + 2424], 0
+    mov qword [rsp + 2432], 0   ; content type from the body kind
+    mov qword [rsp + 2440], 0   ; content type from init.headers (wins)
 
     cmp qword [r12 + PF_ARGC], 1
     jb .mk_resp
@@ -9203,6 +9218,20 @@ vm_exec_fetch:
     mov qword [rsp + 8 + 2408], HTTP_POST
 .f_opt_body:
     pop rsi
+    push rsi
+    mov rdi, rbx
+    lea rdx, [rel s_fx_headers]
+    mov ecx, 7
+    lea r8, [rsp + 8 + 2384]
+    call vm_hobj_get
+    test eax, eax
+    jz .f_nohdr
+    mov rdi, rbx
+    lea rsi, [rsp + 8 + 2384]
+    call forms_find_ct          ; an explicit Content-Type header is always sent
+    mov [rsp + 8 + 2440], rax
+.f_nohdr:
+    pop rsi
     mov rdi, rbx
     lea rdx, [rel s_body]
     mov ecx, 4
@@ -9213,6 +9242,15 @@ vm_exec_fetch:
     mov eax, [rsp + 2384 + VAL_TYPE]
     cmp eax, JVT_NULL
     je .f_url
+    mov rdi, rbx
+    lea rsi, [rsp + 2384]
+    lea rdx, [rsp + 2416]
+    lea rcx, [rsp + 2424]
+    lea r8, [rsp + 2432]
+    call forms_encode_body      ; URLSearchParams / FormData
+    cmp eax, 1
+    je .f_url
+    mov eax, [rsp + 2384 + VAL_TYPE]
     cmp eax, JVT_BYTES
     je .f_body_raw
     cmp eax, JVT_STR
@@ -9253,11 +9291,18 @@ vm_exec_fetch:
     mov rdi, [rsp + 2368]
     mov rsi, [rsp + 2376]
 .do_http:
+    mov rax, [rsp + 2440]
+    test rax, rax
+    jnz .f_ct
+    mov rax, [rsp + 2432]
+.f_ct:
+    mov [rel g_http_post_ctype], rax
     mov rdx, [rsp + 2408]
     mov rcx, [rsp + 2416]
     mov r8, [rsp + 2424]
     mov r9, rsp
     call http_fetch
+    mov qword [rel g_http_post_ctype], 0
     mov r14d, [rsp + RESP_STATUS]
     mov rcx, [rsp + RESP_BODY_LEN]
     mov [rsp + 2376], rcx
@@ -10792,7 +10837,13 @@ vm_harr_push_spread:
     mov eax, [r13 + VAL_DATA]
     imul rcx, rax, HOBJ_SIZE
     test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_SET
-    jz .done
+    jnz .sp_set
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, eax
+    call forms_spread           ; URLSearchParams, FormData, array-likes
+    jmp .done
+.sp_set:
     mov r14d, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
     jmp .sp_arr_id
 .sp_arr:
@@ -12177,6 +12228,15 @@ js_parse_postfix:
     mov [rbx + VM_LAST_LV + LV_NAME_LEN], r14
     cmp dword [rbx + VM_SKIPPING], 0
     jne .loop
+
+    mov rdi, rbx                ; form controls: select.value, form.elements, el.form ...
+    mov esi, r15d
+    mov rdx, r13
+    mov rcx, r14
+    mov r8, r12
+    call forms_dom_get
+    test eax, eax
+    jnz .loop
 
     mov rdi, r13
     mov rsi, r14
@@ -14686,7 +14746,7 @@ js_parse_rel:
     jne .set_b
     mov eax, [r12 + VAL_DATA]
     imul rdx, rax, HOBJ_SIZE
-    test dword [rbx + VM_OBJS_OFF + rdx + HOBJ_FLAGS], 0x01000000
+    test dword [rbx + VM_OBJS_OFF + rdx + HOBJ_FLAGS], OBJF_FORMDATA
     setnz al
     movzx eax, al
     jmp .set_b
@@ -21815,32 +21875,16 @@ vm_exec_p5_ctor:
     mov rdi, rbx
     mov rsi, r12
     mov rdx, r13
-    call vm_exec_urlsp_ctor
+    xor ecx, ecx
+    call forms_ctor
     jmp .done
 
 .c_formdata:
     mov rdi, rbx
-    call vm_hobj_new
-    test eax, eax
-    js .done
-    mov r14d, eax
-    mov rdi, rbx
-    mov esi, 8
-    call vm_harr_new
-    test eax, eax
-    js .done
-    mov r15d, eax
-    mov rdi, rbx
-    mov esi, 8
-    call vm_harr_new
-    test eax, eax
-    js .done
-    imul rcx, r14, HOBJ_SIZE
-    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_FORMDATA
-    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
-    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
-    mov dword [r13 + VAL_TYPE], JVT_HOBJ
-    mov [r13 + VAL_DATA], r14
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 1
+    call forms_ctor
     jmp .done
 
 .c_mutobs:
@@ -23792,177 +23836,7 @@ vm_str_replace:
 
 ; vm_urlsp_parse_into(rdi=vm, esi=keys_arr, edx=vals_arr, rcx=str_ptr, r8=str_len)
 vm_urlsp_parse_into:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 48                 ; [rsp..23]=kv_tmp, [rsp+24]=keys_arr, [rsp+28]=vals_arr
-    mov rbx, rdi
-    mov [rsp + 24], esi
-    mov [rsp + 28], edx
-    mov r12, rcx
-    mov r13, r8
-    test r13, r13
-    jz .done
-    cmp byte [r12], '?'
-    jne .loop
-    inc r12
-    dec r13
-
-.loop:
-    test r13, r13
-    jz .done
-    ; Find '&' or end
-    xor r14, r14
-.find_amp:
-    cmp r14, r13
-    jae .got_pair
-    cmp byte [r12 + r14], '&'
-    je .got_pair
-    inc r14
-    jmp .find_amp
-.got_pair:
-    test r14, r14
-    jz .next_pair
-    ; Find '=' inside [r12 .. r12+r14)
-    xor r15, r15
-.find_eq:
-    cmp r15, r14
-    jae .no_eq
-    cmp byte [r12 + r15], '='
-    je .has_eq
-    inc r15
-    jmp .find_eq
-.has_eq:
-    ; key = [r12, r15], val = [r12+r15+1, r14-r15-1]
-    mov rdi, rbx
-    mov rsi, r12
-    mov rdx, r15
-    call vm_arena_strdup
-    mov dword [rsp + VAL_TYPE], JVT_STR
-    mov [rsp + VAL_DATA], rax
-    mov [rsp + VAL_LEN], r15
-    mov rdi, rbx
-    mov esi, [rsp + 24]
-    mov rdx, rsp
-    call vm_harr_push
-
-    lea rsi, [r12 + r15 + 1]
-    mov rdx, r14
-    sub rdx, r15
-    dec rdx
-    push rdx
-    mov rdi, rbx
-    call vm_arena_strdup
-    pop rdx
-    mov dword [rsp + VAL_TYPE], JVT_STR
-    mov [rsp + VAL_DATA], rax
-    mov [rsp + VAL_LEN], rdx
-    mov rdi, rbx
-    mov esi, [rsp + 28]
-    mov rdx, rsp
-    call vm_harr_push
-    jmp .next_pair
-
-.no_eq:
-    mov rdi, rbx
-    mov rsi, r12
-    mov rdx, r14
-    call vm_arena_strdup
-    mov dword [rsp + VAL_TYPE], JVT_STR
-    mov [rsp + VAL_DATA], rax
-    mov [rsp + VAL_LEN], r14
-    mov rdi, rbx
-    mov esi, [rsp + 24]
-    mov rdx, rsp
-    call vm_harr_push
-    mov dword [rsp + VAL_TYPE], JVT_STR
-    lea rax, [rel s_empty_str]
-    mov [rsp + VAL_DATA], rax
-    mov qword [rsp + VAL_LEN], 0
-    mov rdi, rbx
-    mov esi, [rsp + 28]
-    mov rdx, rsp
-    call vm_harr_push
-
-.next_pair:
-    add r12, r14
-    sub r13, r14
-    test r13, r13
-    jz .done
-    inc r12                     ; skip '&'
-    dec r13
-    jmp .loop
-
-.done:
-    add rsp, 48
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; vm_exec_urlsp_ctor(rdi=vm, rsi=pf, rdx=out_val)
-vm_exec_urlsp_ctor:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 32
-    mov rbx, rdi
-    mov r12, rsi
-    mov r13, rdx
-
-    mov rdi, rbx
-    call vm_hobj_new
-    test eax, eax
-    js .done
-    mov r14d, eax
-    mov rdi, rbx
-    mov esi, 8
-    call vm_harr_new
-    test eax, eax
-    js .done
-    mov r15d, eax
-    mov rdi, rbx
-    mov esi, 8
-    call vm_harr_new
-    test eax, eax
-    js .done
-    mov [rsp + 16], eax
-    imul rcx, r14, HOBJ_SIZE
-    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_URLSP
-    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
-    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
-    mov dword [r13 + VAL_TYPE], JVT_HOBJ
-    mov [r13 + VAL_DATA], r14
-    mov qword [r13 + VAL_LEN], 0
-
-    cmp qword [r12 + PF_ARGC], 1
-    jb .done
-    mov rdi, rbx
-    lea rsi, [r12 + PF_ARGS]
-    lea rdx, [rsp]
-    lea rcx, [rsp + 8]
-    call val_to_str
-    mov rdi, rbx
-    mov esi, r15d
-    mov edx, [rsp + 16]
-    mov rcx, [rsp]
-    mov r8, [rsp + 8]
-    call vm_urlsp_parse_into
-
-.done:
-    add rsp, 32
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
+    jmp forms_urlsp_parse       ; percent-decoding parser lives in forms.asm
 
 ; vm_exec_url_ctor(rdi=vm, rsi=pf, rdx=out_val)
 ; Parses scheme://hostname[:port]/pathname?search into HOBJ properties + searchParams!
@@ -24263,171 +24137,7 @@ vm_exec_url_ctor:
 ; vm_exec_urlsp_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
 ; Supports: get, set, append, has, delete, toString
 vm_exec_urlsp_method:
-    push rbp
-    mov rbp, rsp
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 1088               ; [rsp..1023]=str_buf, [rsp+1024..]=kv locals
-    mov rbx, rdi
-    mov r12, rsi
-    mov r13, rdx
-    mov r14d, [rcx + HOBJ_EXTRA]   ; keys arr
-    mov r15d, [rcx + HOBJ_EXTRA2]  ; vals arr
-
-    ; .toString()
-    mov rdi, [r12 + PF_MPTR]
-    mov rsi, [r12 + PF_MLEN]
-    lea rdx, [rel s_toString]
-    mov ecx, 8
-    call str_eq
-    test eax, eax
-    jz .usp_append
-    xor r8, r8                  ; out_pos
-    mov rax, r14
-    shl rax, 5
-    lea r9, [rbx + VM_ARRS_OFF + rax]
-    mov rax, r15
-    shl rax, 5
-    lea r10, [rbx + VM_ARRS_OFF + rax]
-    xor r11d, r11d
-.ts_l:
-    cmp r11d, [r9 + HARR_LEN]
-    jae .ts_fin
-    test r11d, r11d
-    jz .ts_k
-    cmp r8, 1020
-    jae .ts_fin
-    mov byte [rsp + r8], '&'
-    inc r8
-.ts_k:
-    imul rax, r11, VAL_SIZE
-    mov rsi, [r9 + HARR_DATA]
-    mov rdx, [rsi + rax + VAL_LEN]
-    mov rsi, [rsi + rax + VAL_DATA]
-    mov rcx, 1018
-    sub rcx, r8
-    cmp rdx, rcx
-    cmova rdx, rcx
-    push r8
-    push r9
-    push r10
-    push r11
-    push rdx
-    lea rdi, [rsp + 40 + r8]
-    call mem_copy
-    pop rdx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    add r8, rdx
-    mov byte [rsp + r8], '='
-    inc r8
-    imul rax, r11, VAL_SIZE
-    mov rsi, [r10 + HARR_DATA]
-    mov rdx, [rsi + rax + VAL_LEN]
-    mov rsi, [rsi + rax + VAL_DATA]
-    mov rcx, 1020
-    sub rcx, r8
-    cmp rdx, rcx
-    cmova rdx, rcx
-    push r8
-    push r9
-    push r10
-    push r11
-    push rdx
-    lea rdi, [rsp + 40 + r8]
-    call mem_copy
-    pop rdx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    add r8, rdx
-    inc r11d
-    jmp .ts_l
-.ts_fin:
-    mov rdi, rbx
-    mov rsi, rsp
-    mov rdx, r8
-    push r8
-    call vm_arena_strdup
-    pop r8
-    mov dword [r13 + VAL_TYPE], JVT_STR
-    mov [r13 + VAL_DATA], rax
-    mov [r13 + VAL_LEN], r8
-    jmp .done
-
-.usp_append:
-    mov rdi, [r12 + PF_MPTR]
-    mov rsi, [r12 + PF_MLEN]
-    lea rdx, [rel s_append]
-    mov ecx, 6
-    call str_eq
-    test eax, eax
-    jz .usp_map
-    cmp qword [r12 + PF_ARGC], 2
-    jb .done
-    ; Convert both args to string and push
-    mov rdi, rbx
-    lea rsi, [r12 + PF_ARGS]
-    lea rdx, [rsp + 1024]
-    lea rcx, [rsp + 1032]
-    call val_to_str
-    mov rdi, rbx
-    mov rsi, [rsp + 1024]
-    mov rdx, [rsp + 1032]
-    call vm_arena_strdup
-    mov dword [rsp + 1040 + VAL_TYPE], JVT_STR
-    mov [rsp + 1040 + VAL_DATA], rax
-    mov rax, [rsp + 1032]
-    mov [rsp + 1040 + VAL_LEN], rax
-    mov rdi, rbx
-    mov esi, r14d
-    lea rdx, [rsp + 1040]
-    call vm_harr_push
-
-    mov rdi, rbx
-    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
-    lea rdx, [rsp + 1024]
-    lea rcx, [rsp + 1032]
-    call val_to_str
-    mov rdi, rbx
-    mov rsi, [rsp + 1024]
-    mov rdx, [rsp + 1032]
-    call vm_arena_strdup
-    mov dword [rsp + 1040 + VAL_TYPE], JVT_STR
-    mov [rsp + 1040 + VAL_DATA], rax
-    mov rax, [rsp + 1032]
-    mov [rsp + 1040 + VAL_LEN], rax
-    mov rdi, rbx
-    mov esi, r15d
-    lea rdx, [rsp + 1040]
-    call vm_harr_push
-    jmp .done
-
-.usp_map:
-    ; Delegate .get / .set / .has / .delete directly to vm_exec_map_method!
-    mov eax, [r12 + PF_OBJ + VAL_DATA]
-    imul rax, HOBJ_SIZE
-    lea rcx, [rbx + VM_OBJS_OFF + rax]
-    mov rdi, rbx
-    mov rsi, r12
-    mov rdx, r13
-    call vm_exec_map_method
-
-.done:
-    add rsp, 1088
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    ret
+    jmp forms_urlsp_method      ; full URLSearchParams / FormData semantics in forms.asm
 
 ; vm_exec_formdata_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
 ; Reuses URLSearchParams/Map logic: .append, .set, .get, .has, .delete

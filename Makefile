@@ -38,6 +38,7 @@ SRCS_COMMON := \
 	src/dom/css.asm \
 	src/js/regex.asm \
 	src/js/es_std.asm \
+	src/js/forms.asm \
 	src/js/modules.asm \
 	src/js/sw.asm \
 	src/js/vm.asm \
