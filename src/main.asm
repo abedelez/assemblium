@@ -58,6 +58,7 @@ extern devtools_set_wgsl_jit_cb, devtools_pick_node_at, devtools_paint_picker_ov
 extern x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
 extern wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_close
 extern cdp_init, cdp_close, cdp_serve_once
+extern js_take_nav
 extern mcp_serve_loop
 
 %define SUBRES_MAX              96
@@ -1593,6 +1594,8 @@ assemblium_main:
     lea rsi, [rel g_state]
     mov edx, 100
     call cdp_serve_once
+    lea rdi, [rel g_state]
+    call browser_js_nav_poll
     jmp .run_headless_cdp
 
 ; ============================================================================
@@ -1642,6 +1645,8 @@ assemblium_main:
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
 
 .gui_chk_raf:
+    lea rdi, [rel g_state]
+    call browser_js_nav_poll    ; form.submit() / requestSubmit() / submit-button click() from script
     ; Tick JS requestAnimationFrame / setTimeout timers
     lea rdi, [rel g_state + BS_DOC]
     call js_has_raf
@@ -1724,6 +1729,8 @@ assemblium_main:
     lea rsi, [rel g_state]
     xor edx, edx
     call cdp_serve_once
+    lea rdi, [rel g_state]
+    call browser_js_nav_poll
     jmp .gui_loop
 
 .gui_timeout_pop:
@@ -1734,6 +1741,8 @@ assemblium_main:
     lea rsi, [rel g_state]
     xor edx, edx
     call cdp_serve_once
+    lea rdi, [rel g_state]
+    call browser_js_nav_poll
     jmp .gui_loop
 
 .gui_quit_pop:
@@ -4300,6 +4309,25 @@ tab_close:
 .done:
     pop r13
     pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; browser_js_nav_poll(rdi=state_ptr): run a form submission that script asked for
+; (form.submit(), requestSubmit(), submit-button click()). It runs here, between
+; JS calls, because a navigation frees the JS VM.
+; ============================================================================
+global browser_js_nav_poll
+browser_js_nav_poll:
+    push rbx
+    mov rbx, rdi
+    call js_take_nav
+    test eax, eax
+    js .done
+    mov rdi, rbx
+    mov esi, eax
+    call browser_submit_form
+.done:
     pop rbx
     ret
 

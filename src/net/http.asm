@@ -50,6 +50,10 @@ str_post_hdrs:
     db "Content-Type: application/x-www-form-urlencoded", 13, 10
     db "Content-Length: "
 str_post_hdrs_len   equ $ - str_post_hdrs
+str_ct_name:        db "Content-Type: "
+str_ct_name_len     equ $ - str_ct_name
+str_cl_after_ct:    db 13, 10, "Content-Length: "
+str_cl_after_ct_len equ $ - str_cl_after_ct
 str_crlf:           db 13, 10
 str_crlf2:          db 13, 10, 13, 10
 str_lf2:            db 10, 10
@@ -190,6 +194,8 @@ align 4
 g_prefer_h3:        dd 1            ; default 1: auto-prefer HTTP/3 (QUIC v1) on public HTTPS:443
 
 section .bss
+global g_http_post_ctype
+g_http_post_ctype: resq 1   ; NUL-terminated Content-Type for the next POST (0 = urlencoded)
 align 8
 ; Spinlocks (0 = unlocked, 1 = locked)
 g_cookie_lock:      resd 1
@@ -5098,6 +5104,8 @@ http_fetch:
 .chk_post_hdrs:
     cmp qword [rbp - H_METHOD], HTTP_POST
     jne .end_hdrs
+    cmp qword [rel g_http_post_ctype], 0
+    jne .post_ctype_custom
     mov rdi, r12
     mov rsi, r13
     lea rdx, [rel str_post_hdrs]
@@ -5105,6 +5113,32 @@ http_fetch:
     mov r8, r14
     call buf_append
     mov r13, rax
+    jmp .post_ctype_done
+.post_ctype_custom:             ; Content-Type chosen by the caller (fetch / XHR)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_ct_name]
+    mov ecx, str_ct_name_len
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+    mov rdi, [rel g_http_post_ctype]
+    call str_len
+    mov rcx, rax
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, [rel g_http_post_ctype]
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_cl_after_ct]
+    mov ecx, str_cl_after_ct_len
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+.post_ctype_done:
 
     mov rdi, [rbp - H_POST_LEN]
     lea rsi, [rbp - H_NUM_STR]

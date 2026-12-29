@@ -69,7 +69,7 @@ def test_crypto_vectors():
             "build/rel/net/inflate.o", "build/rel/net/brotli.o", "build/rel/net/vp8_enc.o", "build/rel/net/webrtc.o",
             "build/rel/net/cdp.o", "build/rel/net/mcp.o", "build/rel/net/serve.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
-            "build/rel/js/regex.o", "build/rel/js/es_std.o", "build/rel/js/modules.o", "build/rel/js/sw.o",
+            "build/rel/js/regex.o", "build/rel/js/es_std.o", "build/rel/js/forms.o", "build/rel/js/modules.o", "build/rel/js/sw.o",
             "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o", "build/rel/js/wasi.o",
             "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
             "build/rel/render/vp8.o", "build/rel/render/h264.o", "build/rel/render/aac.o", "build/rel/render/audio_dec.o", "build/rel/render/mp4.o",
@@ -828,6 +828,14 @@ def test_v10_mcp_actions():
     subprocess.run([sys.executable, "tests/test_mcp_actions.py"], check=True)
 
 
+def test_v10_js_form_submit():
+    subprocess.run([sys.executable, "tests/test_js_forms.py", "submit", BIN], check=True)
+
+
+def test_v10_js_formdata():
+    subprocess.run([sys.executable, "tests/test_js_forms.py", "formdata", BIN], check=True)
+
+
 def test_v10_scraping_net():
     subprocess.run([sys.executable, "tests/test_scraping_net.py"], check=True)
 
@@ -872,6 +880,8 @@ if __name__ == "__main__":
     test_v10_media_aac_mse()
     test_v10_agent_cdp()
     test_v10_mcp_actions()
+    test_v10_js_form_submit()
+    test_v10_js_formdata()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
     print("=== ALL TESTS PASSED ===")

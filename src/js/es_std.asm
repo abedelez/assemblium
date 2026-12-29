@@ -32,6 +32,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+extern forms_spread, forms_ctor, forms_dom_method, forms_after_click, forms_encode_body, forms_xhr_set_header, forms_xhr_get_ct, g_http_post_ctype
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern arena_strdup
 extern sys_write_all, sys_now_us, sys_getrandom
@@ -969,6 +970,7 @@ s_avx2:             db "avx2", 0
 s_queue:            db "queue", 0
 s_writeBuffer:      db "writeBuffer", 0
 s_submit:           db "submit", 0
+s_requestSubmit:    db "requestSubmit", 0
 s_createShaderMod:  db "createShaderModule", 0
 s_createRenderPipe: db "createRenderPipeline", 0
 s_createCompPipe:   db "createComputePipeline", 0
@@ -2955,7 +2957,7 @@ es_exec_ctor:
     cmp rax, OBJ_URL_CTOR
     je .c_url
     cmp rax, OBJ_FORMDATA_CTOR
-    je .c_headers
+    je .c_formdata_new
     cmp rax, OBJ_MEDIASOURCE_CTOR
     je .c_mediasource
     cmp rax, OBJ_RESIZEOBS_CTOR
@@ -3472,6 +3474,14 @@ es_exec_ctor:
     call vm_hobj_set
     mov dword [r13 + VAL_TYPE], JVT_HOBJ
     mov [r13 + VAL_DATA], r14
+    jmp .handled
+
+.c_formdata_new:                ; FormData is not a Headers object: entries live in forms.asm
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 1
+    call forms_ctor
     jmp .handled
 
 .c_headers:
@@ -5342,6 +5352,12 @@ es_exec_ns_method:
     inc ecx
     jmp .afset_l
 .af_arrlike:
+    mov rdi, rbx                ; URLSearchParams / FormData / iterators from keys(), values(), entries()
+    mov esi, [rsp + 64]
+    mov edx, [r12 + PF_ARGS + VAL_DATA]
+    call forms_spread
+    test eax, eax
+    jnz .handled
     mov rdi, rbx
     mov esi, [r12 + PF_ARGS + VAL_DATA]
     lea rdx, [rel s_length]
@@ -7794,7 +7810,12 @@ es_exec_hobj_ext:
     mov ecx, 16
     call str_eq
     test eax, eax
-    jnz .handled
+    jz .xhr_notsrh
+    mov rdi, rbx
+    mov rsi, r12
+    call forms_xhr_set_header   ; keeps a Content-Type header for send()
+    jmp .handled
+.xhr_notsrh:
     mov rdi, [r12 + PF_MPTR]
     mov rsi, [r12 + PF_MLEN]
     lea rdx, [rel s_overrideMimeType]
@@ -7946,6 +7967,7 @@ es_exec_hobj_ext:
     ; Optional POST body
     xor r8, r8
     xor r9, r9
+    mov qword [rsp + 80], 0     ; content type chosen by the body kind
     cmp qword [r12 + PF_ARGC], 1
     jb .xs_do
     cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_NULL
@@ -7954,7 +7976,16 @@ es_exec_hobj_ext:
     lea rsi, [r12 + PF_ARGS]
     lea rdx, [rsp + 64]
     lea rcx, [rsp + 72]
+    lea r8, [rsp + 80]
+    call forms_encode_body      ; URLSearchParams / FormData / string
+    cmp eax, 1
+    je .xs_enc
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 64]
+    lea rcx, [rsp + 72]
     call val_to_str
+.xs_enc:
     mov r8, [rsp + 64]
     mov r9, [rsp + 72]
 .xs_do:
@@ -7965,11 +7996,24 @@ es_exec_hobj_ext:
     call mem_zero
     pop r8                      ; body_len -> r8
     pop rcx                     ; body_ptr -> rcx
+    push rcx
+    push r8
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    call forms_xhr_get_ct       ; setRequestHeader('Content-Type') wins
+    pop r8
+    pop rcx
+    test rax, rax
+    jnz .xs_ct
+    mov rax, [rsp + 80]
+.xs_ct:
+    mov [rel g_http_post_ctype], rax
     lea rdi, [r12 + PF_SCRATCH]
     mov rsi, [rsp + 48]
     mov edx, [rsp + 56]
     lea r9, [rsp + 96]
     call http_fetch
+    mov qword [rel g_http_post_ctype], 0
     ; Copy response body into VM arena
     mov r15d, [rsp + 96 + RESP_STATUS]
     mov rdi, rbx
@@ -14659,6 +14703,8 @@ es_dom_get_prop:
     CHK_DM_PROP s_getRootNode, 11
     CHK_DM_PROP s_getBCR, 21
     CHK_DM_PROP s_click, 5
+    CHK_DM_PROP s_submit, 6
+    CHK_DM_PROP s_requestSubmit, 13
     jmp .miss
 .g_ret_dmfn:
     mov dword [r15 + VAL_TYPE], JVT_NATIVE_FN
@@ -14908,6 +14954,13 @@ es_dom_method:
     mov r15, [r12 + PF_MLEN]
     mov eax, [r12 + PF_OBJ + VAL_DATA]
     mov [rsp + 32], eax         ; node_idx
+
+    mov rdi, rbx                ; form.submit(), form.requestSubmit()
+    mov rsi, r12
+    mov rdx, r13
+    call forms_dom_method
+    test eax, eax
+    jnz .handled
 
     ; insertBefore(newNode, refNode)
     mov rdi, r14
@@ -15251,6 +15304,10 @@ es_dom_method:
     mov esi, [rsp + 32]
     mov rdx, rsp
     call es_dispatch_event
+    mov edx, eax
+    mov rdi, rbx
+    mov esi, [rsp + 32]
+    call forms_after_click      ; submit button: "submit" event, then the submission
     jmp .handled
 
 .dm_matches:
