@@ -25,6 +25,7 @@ extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_h
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
+extern css_set_sheet_base
 extern css_apply_document, css_parse_external_sheet, css_font_face_entry, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
@@ -2838,10 +2839,14 @@ browser_navigate_ex:
     jne .imp_free
     cmp qword [rsp + URL_MAX_LEN + RESP_BODY_PTR], 0
     je .imp_free
+    mov rdi, rsp                ; the imported sheet's URL: base of its @font-face URLs
+    call css_set_sheet_base
     lea rdi, [rbx + BS_DOC]
     mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
     mov rdx, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
     call css_parse_external_sheet
+    xor edi, edi
+    call css_set_sheet_base
     mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 516], 1
 .imp_free:
     lea rdi, [rsp + URL_MAX_LEN]
@@ -3523,10 +3528,16 @@ browser_load_subresources:
     jmp .proc_free
 
 .handle_css:
+    imul rax, r13, URL_MAX_LEN
+    lea rdi, [rel g_sub_urls]
+    add rdi, rax                ; the sheet's URL: base of its @font-face URLs
+    call css_set_sheet_base
     mov rdi, r12
     mov rsi, [r15 + RESP_BODY_PTR]
     mov rdx, [r15 + RESP_BODY_LEN]
     call css_parse_external_sheet
+    xor edi, edi
+    call css_set_sheet_base
 
 .proc_free:
     mov rdi, r15

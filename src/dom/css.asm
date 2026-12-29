@@ -8,6 +8,7 @@ extern dom_get_attr, dom_tag_from_name, data_uri_decode
 extern dom_get_shadow_root, dom_get_shadow_host
 extern mem_alloc_pages, mem_free_pages
 extern arena_strdup, arena_alloc, arena_alloc_unaligned, mem_copy, mem_zero
+extern url_parse, url_resolve
 extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u64
 
 ; Reserved slot in DomDoc (bytes 152..255, after DOC_SHADOW_MAP_PTR/DOC_SHADOW_HOST_PTR)
@@ -121,6 +122,8 @@ g_ext_import_count: resd 1
 g_import_lens:      resd CSS_MAX_IMPORTS
 g_import_urls:      resb (CSS_MAX_IMPORTS * CSS_IMPORT_STRIDE)
 g_ff_count:         resd 1
+g_css_sheet_ok:    resd 1                      ; 1 = g_css_sheet_url holds the URL of the sheet being parsed
+g_css_sheet_url:   resb URL_SIZE
 alignb 8
 g_ff_tab:           resb (FF_MAX * FF_STRIDE)   ; per face: hash, family id, bold, url_len, url[240]
 g_grid_area_cnt:    resd 1
@@ -857,6 +860,7 @@ named_colors:
 section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
+global css_set_sheet_base
 global css_get_ext, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
 
 ; ============================================================================
@@ -14523,14 +14527,52 @@ css_parse_fontface_body:
     mov [rbx], r14d
     mov [rbx + 4], eax
     mov [rbx + 8], r15d
+    cmp dword [rel g_css_sheet_ok], 0
+    je .copy_rel
+    ; The face comes from an external sheet: store the URL resolved against the sheet.
+    lea rdi, [rel g_css_sheet_url]
+    mov rsi, r8
+    mov rdx, [rsp + 8]
+    lea rcx, [rbx + 16]
+    mov r8d, 240
+    call url_resolve
+    test rax, rax
+    jle .done
+    cmp rax, 239
+    ja .done
+    jmp .set_len
+.copy_rel:
     mov rax, [rsp + 8]
-    mov [rbx + 12], eax
     lea rdi, [rbx + 16]
     mov rsi, r8
     mov rdx, rax
     call mem_copy
     mov rax, [rsp + 8]
+.set_len:
+    mov [rbx + 12], eax
     mov byte [rbx + 16 + rax], 0
+    ; skip a face that is already in the table (same family, weight and URL)
+    mov r9d, [rel g_ff_count]
+    lea r10, [rel g_ff_tab]
+.dup_lp:
+    test r9d, r9d
+    jz .dup_done
+    cmp [r10], r14d
+    jne .dup_next
+    cmp [r10 + 8], r15d
+    jne .dup_next
+    cmp [r10 + 12], eax
+    jne .dup_next
+    lea rsi, [r10 + 16]
+    lea rdi, [rbx + 16]
+    mov ecx, eax
+    repe cmpsb
+    je .done
+.dup_next:
+    add r10, FF_STRIDE
+    dec r9d
+    jmp .dup_lp
+.dup_done:
     inc dword [rel g_ff_count]
 .done:
     add rsp, 16
@@ -20467,6 +20509,29 @@ and byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
     ret
 
 ; ============================================================================
+; css_set_sheet_base(rdi=NUL-terminated absolute URL of the stylesheet that is parsed next,
+;                    or 0 for none). @font-face URLs of that sheet are resolved against it.
+; ============================================================================
+css_set_sheet_base:
+    mov dword [rel g_css_sheet_ok], 0
+    test rdi, rdi
+    jz .r
+    xor esi, esi
+.len:
+    cmp byte [rdi + rsi], 0
+    je .have_len
+    inc rsi
+    jmp .len
+.have_len:
+    lea rdx, [rel g_css_sheet_url]
+    call url_parse
+    test rax, rax
+    jnz .r
+    mov dword [rel g_css_sheet_ok], 1
+.r:
+    ret
+
+; ============================================================================
 ; css_parse_external_sheet(rdi=doc_ptr, rsi=css_ptr, rdx=css_len) -> rax=0 ok, -1 err
 ; ============================================================================
 css_parse_external_sheet:
@@ -20493,6 +20558,7 @@ css_parse_external_sheet:
     jnz .ext_keep
     mov dword [rel g_layer_count], 0
     mov dword [rel g_import_count], 0
+    mov dword [rel g_ff_count], 0
 .ext_keep:
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
     mov dword [rel g_css_root_font_px], 16
@@ -20541,7 +20607,10 @@ css_apply_document:
 
     mov dword [rel g_css_keyframes], 0
     mov dword [rel g_css_root_font_px], 16
+    cmp dword [rbx + DOC_EXT_CSS_COUNT], 0
+    jne .keep_ff                ; faces of external sheets were recorded already
     mov dword [rel g_ff_count], 0
+.keep_ff:
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0
     mov dword [rel g_mask_url_pos], 0

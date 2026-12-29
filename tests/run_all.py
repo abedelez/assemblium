@@ -738,6 +738,71 @@ def test_live_https_x509_h3_h2():
             print(f"[PASS] Live {pq}+{proto.upper()}+X.509: {url:<36} 200 OK | {pq} | {proto} | RSS={rss_kb} KB")
 
 
+def test_font_face_external_sheet():
+    """@font-face in a linked or imported stylesheet loads, and its relative URL is
+    resolved against the stylesheet, not the page. Own pages on a local server.
+    """
+    with open("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "rb") as f:
+        font = f.read()
+    text = "Hamburgefonstiv 0123"
+    face = "@font-face{font-family:Fa;src:url(%s) format(\"truetype\")}.w{font-family:Fa;font-size:30px}"
+
+    def page(head):
+        return ('<!doctype html><meta charset="utf-8"><style>body{margin:10px;background:#fff}</style>%s'
+                '<p class="w">%s</p>' % (head, text)).encode()
+
+    files = {
+        "/assets/f.ttf": ("font/ttf", font),
+        "/assets/rel.css": ("text/css", (face % "f.ttf").encode()),
+        "/assets/root.css": ("text/css", (face % "/assets/f.ttf").encode()),
+        "/assets/imp.css": ("text/css", (face % "f.ttf").encode()),
+        "/sub/link_rel.html": ("text/html", page('<link rel="stylesheet" href="/assets/rel.css">')),
+        "/sub/link_root.html": ("text/html", page('<link rel="stylesheet" href="/assets/root.css">')),
+        "/sub/import.html": ("text/html", page('<style>@import url(/assets/imp.css);</style>')),
+        "/sub/inline.html": ("text/html", page("<style>%s</style>" % (face % "/assets/f.ttf"))),
+        "/sub/plain.html": ("text/html", page("<style>.w{font-size:30px}</style>")),
+    }
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            requests.append(self.path)
+            ctype, body = files.get(self.path, ("text/plain", None))
+            self.send_response(200 if body is not None else 404)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body or b"")))
+            self.end_headers()
+            self.wfile.write(body or b"")
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def shot(td, name):
+        png = os.path.join(td, name + ".png")
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "100", "--screenshot", png,
+                     f"http://127.0.0.1:{port}/sub/{name}.html"])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            ref, plain = shot(td, "inline"), shot(td, "plain")
+            assert ref != plain, "the inline web font was not used"
+            for name in ("link_rel", "link_root", "import"):
+                assert shot(td, name) == ref, f"{name}: web font of an external sheet not used"
+        bad = [r for r in requests if r.endswith("/f.ttf") and r != "/assets/f.ttf"]
+        assert not bad, f"font requested from a wrong URL: {bad}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("[PASS] @font-face in linked and imported stylesheets (loaded; URL relative to the sheet)")
+
+
 def test_canonical_w3c_acid1_acid2():
     a1_path = os.path.abspath("tests/fixtures/acid1_w3c.htm")
     a2_path = os.path.abspath("tests/fixtures/acid2_w3c.html")
@@ -1072,6 +1137,7 @@ if __name__ == "__main__":
     test_rtl_direction()
     test_svg_css_paint()
     test_font_face_family()
+    test_font_face_external_sheet()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
