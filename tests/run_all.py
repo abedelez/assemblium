@@ -836,6 +836,33 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def _same(a, b, what):
+    assert a.size == b.size and a.tobytes() == b.tobytes(), f"{what}: images differ"
+
+
+def test_layout_100vh_no_scrollbar():
+    # A page that is exactly one viewport high (height:100vh) must not get a scrollbar.
+    html = "<!DOCTYPE html><html><head><style>body{margin:0}.a{height:100vh;background:#cde}</style></head><body><div class=a>x</div></body></html>"
+    im = _shot_html(html, 400, 300)
+    assert im.getpixel((396, 100)) == (204, 221, 238), f"scrollbar drawn: {im.getpixel((396, 100))}"
+    # a page taller than the viewport still scrolls
+    im2 = _shot_html(html.replace("100vh", "150vh"), 400, 300)
+    assert im2.getpixel((396, 100)) != (204, 221, 238), "tall page lost its scrollbar"
+    print("[PASS] Layout: height:100vh page has no scrollbar, taller page keeps it")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -874,4 +901,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_layout_100vh_no_scrollbar()
     print("=== ALL TESTS PASSED ===")
