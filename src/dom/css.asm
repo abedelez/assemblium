@@ -12978,6 +12978,16 @@ css_extract_content:
 ; Supports multi-rule merging, content: none clearing, position: absolute offsets,
 ; inline-block rotated border separators, and styled empty content: "" boxes!
 ; ============================================================================
+; Frame of css_apply_pseudo_decls: a temporary node + extras, then the saved values. Derived from
+; CE_SIZE so that growing CssExt cannot overlap the slots.
+%define PSD_HOST        (NODE_SIZE + CE_SIZE)
+%define PSD_PSEUDO      (PSD_HOST + 8)
+%define PSD_DECL_PTR    (PSD_HOST + 16)
+%define PSD_DECL_LEN    (PSD_HOST + 24)
+%define PSD_SAVED_EXT   (PSD_HOST + 32)
+%define PSD_CONTENT     (PSD_HOST + 40)
+%define PSD_FRAME       (PSD_HOST + 56)
+
 css_apply_pseudo_decls:
     push rbp
     mov rbp, rsp
@@ -12986,13 +12996,11 @@ css_apply_pseudo_decls:
     push r13
     push r14
     push r15
-    sub rsp, 552                ; [rsp+0..127]=tmp_node(128), [rsp+128..495]=tmp_ext(368),
-                                ; [rsp+496]=host_ext, [rsp+504]=pseudo, [rsp+512]=decl_ptr,
-                                ; [rsp+520]=decl_len, [rsp+528]=saved_cur_ext, [rsp+536]=content_res
-    mov [rsp + 496], rsi
-    mov [rsp + 504], edx
-    mov [rsp + 512], rcx
-    mov [rsp + 520], r8
+    sub rsp, PSD_FRAME          ; [rsp+0..127]=tmp_node, [rsp+128 .. PSD_HOST)=tmp_ext(CE_SIZE), then the PSD_* slots
+    mov [rsp + PSD_HOST], rsi
+    mov [rsp + PSD_PSEUDO], edx
+    mov [rsp + PSD_DECL_PTR], rcx
+    mov [rsp + PSD_DECL_LEN], r8
     mov r12, rdi
     mov r13, rsi
     test r13, r13
@@ -13007,15 +13015,15 @@ css_apply_pseudo_decls:
     lea rdx, [r13 + CE_AFTER_PTR]
     lea rcx, [r13 + CE_AFTER_LEN]
 .ex_go:
-    mov rdi, [rsp + 512]
-    mov rsi, [rsp + 520]
+    mov rdi, [rsp + PSD_DECL_PTR]
+    mov rsi, [rsp + PSD_DECL_LEN]
     call css_extract_content
-    mov [rsp + 536], eax
+    mov [rsp + PSD_CONTENT], eax
     cmp eax, 2
     jne .chk_has_cnt
 
     ; content: none / normal -> completely clear this pseudo-element!
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .clr_aft
     mov qword [r13 + CE_BEFORE_PTR], 0
     mov dword [r13 + CE_BEFORE_LEN], 0
@@ -13038,7 +13046,7 @@ css_apply_pseudo_decls:
     jmp .done
 
 .chk_has_cnt:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .chc_aft
     lea r15, [r13 + CE_BEF_FLAGS]
     jmp .chc_chk
@@ -13047,12 +13055,12 @@ css_apply_pseudo_decls:
 .chc_chk:
     ; Always apply & merge pseudo declarations even if content: "" arrives in a later rule!
     ; (e.g. Rule 1 sets display: inline-block; Rule 2 sets content: ""; border-right: ...!)
-    cmp dword [rsp + 536], 1
+    cmp dword [rsp + PSD_CONTENT], 1
     jne .run_decls
     or dword [r15], CEPF_HAS_CONTENT
 
 .run_decls:
-    ; Zero tmp_node (128) + tmp_ext (368) = 496 bytes (safely below [rsp+496]!)
+    ; Zero tmp_node (128) + tmp_ext (CE_SIZE) = PSD_HOST bytes (the slots above are not touched)
     mov rdi, rsp
     mov esi, NODE_SIZE + CE_SIZE
     call mem_zero
@@ -13063,17 +13071,17 @@ css_apply_pseudo_decls:
     mov byte [rsp + NODE_STYLE_DISPLAY], 0xFF   ; sentinel: display not set by this rule
 
     mov rax, [rel g_css_cur_ext]
-    mov [rsp + 528], rax
+    mov [rsp + PSD_SAVED_EXT], rax
     lea rax, [rsp + NODE_SIZE]
     mov [rel g_css_cur_ext], rax
 
     mov rdi, rsp
-    mov rsi, [rsp + 512]
-    mov rdx, [rsp + 520]
+    mov rsi, [rsp + PSD_DECL_PTR]
+    mov rdx, [rsp + PSD_DECL_LEN]
     mov ecx, 2
     call css_apply_decls_mode
 
-    mov rax, [rsp + 528]
+    mov rax, [rsp + PSD_SAVED_EXT]
     mov [rel g_css_cur_ext], rax
 
     lea r14, [rsp + NODE_SIZE]
@@ -13096,7 +13104,7 @@ css_apply_pseudo_decls:
     jmp .ps_zero
 
 .ps_merge:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .dst_aft
     lea r15, [r13 + CE_BEF_BT_W]
     lea rbx, [r13 + CE_BEF_FLAGS]
@@ -13217,7 +13225,7 @@ css_apply_pseudo_decls:
     or eax, [r15 + 12]
     or eax, [r15 + 32]
     jz .done
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .mk_aft
     or dword [r13 + CE_POS_MASK], CEPM_BEF_BOX
     jmp .done
@@ -13225,7 +13233,7 @@ css_apply_pseudo_decls:
     or dword [r13 + CE_POS_MASK], CEPM_AFT_BOX
 
 .done:
-    add rsp, 552
+    add rsp, PSD_FRAME
     pop r15
     pop r14
     pop r13
