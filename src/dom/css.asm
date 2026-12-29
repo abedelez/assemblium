@@ -4516,6 +4516,282 @@ css_parse_length:
 ; ============================================================================
 ; Internal: css_parse_dim_px(rdi=ptr, rsi=len) -> eax = px (clamped 0..4096)
 ; ============================================================================
+; ----------------------------------------------------------------------------
+; pgt_val(rdi=text, rsi=len) -> eax = track value, 0 = unsupported
+;   "<n>fr" -> -(n * 100) (0.01fr steps), a length -> px (1..4096)
+; ----------------------------------------------------------------------------
+pgt_val:
+    test rsi, rsi
+    jz .pv_bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    jbe .pv_start
+    cmp byte [rdi], '.'
+    jne .pv_bad
+.pv_start:
+    cmp byte [rdi + rsi - 1], '%'
+    je .pv_bad
+    cmp rsi, 3
+    jb .pv_px
+    movzx eax, byte [rdi + rsi - 2]
+    or al, 0x20
+    cmp al, 'f'
+    jne .pv_px
+    movzx eax, byte [rdi + rsi - 1]
+    or al, 0x20
+    cmp al, 'r'
+    jne .pv_px
+    lea r10, [rsi - 2]          ; number length
+    xor eax, eax
+    xor ecx, ecx
+.pv_ip:
+    cmp rcx, r10
+    jae .pv_ipd
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_ipd
+    imul eax, eax, 10
+    add eax, edx
+    inc rcx
+    jmp .pv_ip
+.pv_ipd:
+    imul eax, eax, 100
+    cmp rcx, r10
+    jae .pv_wdone
+    cmp byte [rdi + rcx], '.'
+    jne .pv_wdone
+    inc rcx
+    mov r9d, 10
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    imul edx, r9d
+    add eax, edx
+    mov r9d, 1                  ; first decimal digit x10, second x1
+    inc rcx
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    add eax, edx
+.pv_wdone:
+    test eax, eax
+    jle .pv_bad
+    cmp eax, 10000
+    jle .pv_wneg
+    mov eax, 10000
+.pv_wneg:
+    neg eax
+    ret
+.pv_px:
+    sub rsp, 8
+    call css_parse_dim_px
+    add rsp, 8
+    cmp eax, 1
+    jl .pv_bad
+    cmp eax, 4096
+    jg .pv_bad
+    ret
+.pv_bad:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; css_parse_grid_tracks(rdi=text, rsi=len, rdx=CssExt*)
+; Fills CE_GRID_TRACKS when every track is "<n>fr", a length, or minmax(a, <n>fr|length),
+; there are at most 8 tracks, one of them is flexible, and the sizes are not all 1fr.
+; Anything else leaves the count 0 (equal columns, as before). Preserves all registers.
+; ----------------------------------------------------------------------------
+css_parse_grid_tracks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rbp, rsp
+    sub rsp, 48
+    test rdx, rdx
+    jz .pg_ret
+    mov dword [rdx + CE_GRID_TRACKS], 0
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor ebx, ebx                ; track count
+    xor r15d, r15d              ; text index
+.pg_skip:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ' '
+    ja .pg_tok
+    inc r15
+    jmp .pg_skip
+.pg_tok:
+    cmp byte [r12 + r15], '['
+    jne .pg_scan
+.pg_name:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ']'
+    je .pg_name_end
+    inc r15
+    jmp .pg_name
+.pg_name_end:
+    inc r15
+    jmp .pg_skip
+.pg_scan:
+    mov rcx, r15                ; token start
+    xor edx, edx                ; paren depth
+.pg_sc:
+    cmp r15, r13
+    jae .pg_have
+    movzx eax, byte [r12 + r15]
+    cmp al, '('
+    jne .pg_sc_cp
+    inc edx
+    jmp .pg_sc_n
+.pg_sc_cp:
+    cmp al, ')'
+    jne .pg_sc_ws
+    test edx, edx
+    jz .pg_sc_n
+    dec edx
+    jmp .pg_sc_n
+.pg_sc_ws:
+    test edx, edx
+    jnz .pg_sc_n
+    cmp al, ' '
+    jbe .pg_have
+.pg_sc_n:
+    inc r15
+    jmp .pg_sc
+.pg_have:
+    cmp ebx, 8
+    jae .pg_fail
+    lea rdi, [r12 + rcx]        ; token ptr
+    mov rsi, r15
+    sub rsi, rcx                ; token len
+    cmp rsi, 8
+    jb .pg_plain
+    push rdi
+    push rsi
+    lea rsi, [rel cv_minmax_lp]
+    mov edx, 7
+    call str_casecmp
+    pop rsi
+    pop rdi
+    test rax, rax
+    jnz .pg_plain
+    cmp byte [rdi + rsi - 1], ')'
+    jne .pg_fail
+    ; arg2 = text after the first ',' up to the closing ')'
+    xor ecx, ecx
+.pg_comma:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ','
+    je .pg_arg2
+    inc rcx
+    jmp .pg_comma
+.pg_arg2:
+    inc rcx
+.pg_a2sp:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ' '
+    ja .pg_a2go
+    inc rcx
+    jmp .pg_a2sp
+.pg_a2go:
+    add rdi, rcx
+    sub rsi, rcx
+    dec rsi                     ; drop ')'
+.pg_a2tr:
+    test rsi, rsi
+    jz .pg_fail
+    cmp byte [rdi + rsi - 1], ' '
+    ja .pg_plain
+    dec rsi
+    jmp .pg_a2tr
+.pg_plain:
+    call pgt_val
+    test eax, eax
+    jz .pg_fail
+    mov [rsp + rbx * 4], eax
+    inc ebx
+    jmp .pg_skip
+.pg_done:
+    test ebx, ebx
+    jz .pg_ret
+    xor ecx, ecx                ; i
+    xor esi, esi                ; has_fr
+    xor edi, edi                ; interesting (a fixed track or weight != 1fr)
+.pg_chk:
+    cmp ecx, ebx
+    jge .pg_chk_done
+    mov eax, [rsp + rcx * 4]
+    test eax, eax
+    jg .pg_fixed
+    mov esi, 1
+    cmp eax, -100
+    je .pg_chk_n
+.pg_fixed:
+    mov edi, 1
+.pg_chk_n:
+    inc ecx
+    jmp .pg_chk
+.pg_chk_done:
+    test esi, esi
+    jz .pg_ret
+    test edi, edi
+    jz .pg_ret
+    xor ecx, ecx
+.pg_copy:
+    cmp ecx, ebx
+    jge .pg_copy_done
+    mov eax, [rsp + rcx * 4]
+    mov [r14 + CE_GRID_TRACKS + 4 + rcx * 4], eax
+    inc ecx
+    jmp .pg_copy
+.pg_copy_done:
+    mov [r14 + CE_GRID_TRACKS], ebx
+    jmp .pg_ret
+.pg_fail:
+    mov dword [r14 + CE_GRID_TRACKS], 0
+.pg_ret:
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+
 css_parse_dim_px:
     call css_parse_signed_length
     test rax, rax
@@ -9972,6 +10248,7 @@ and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
     test r8, r8
     jz .gc_chk_rep
     mov dword [r8 + CE_GRID_COL0_PX], 0
+    mov dword [r8 + CE_GRID_TRACKS], 0
 .gc_chk_rep:
     cmp r15, 8
     jb .gc_tokens
@@ -10139,6 +10416,16 @@ and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
     inc rcx
     jmp .gc_loop
 .gc_chk_col0:
+    push rax
+    push rsi
+    push rdi
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rel g_css_cur_ext]
+    call css_parse_grid_tracks
+    pop rdi
+    pop rsi
+    pop rax
     cmp rax, 2
     jb .gc_store
     test rsi, rsi

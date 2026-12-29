@@ -4762,6 +4762,92 @@ lay_layout_flex:
     pop rbp
     ret
 
+; ----------------------------------------------------------------------------
+; lay_grid_tracks_geom: edges of a grid cell from the CE_GRID_TRACKS list.
+;   rdi = tracks (n dwords: >0 fixed px, <0 = -(weight*100) fr), esi = first column,
+;   ecx = span, edx = available width, r8d = column gap, r9d = n
+;   -> eax = left offset, edx = right offset (both from the container's left edge)
+; Clobbers rcx, rsi, r10, r11. A cell that reaches the last column ends at the available width.
+; ----------------------------------------------------------------------------
+lay_grid_tracks_geom:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d, edx               ; avail
+    xor r10d, r10d
+    xor r11d, r11d              ; fixed sum
+    xor r13d, r13d              ; fr weight sum
+.ggt_sum:
+    cmp r10d, r9d
+    jge .ggt_sum_done
+    mov eax, [rdi + r10 * 4]
+    test eax, eax
+    jle .ggt_fr
+    add r11d, eax
+    jmp .ggt_sn
+.ggt_fr:
+    sub r13d, eax
+.ggt_sn:
+    inc r10d
+    jmp .ggt_sum
+.ggt_sum_done:
+    lea eax, [r9d - 1]
+    imul eax, r8d
+    add eax, r11d
+    mov r14d, r12d
+    sub r14d, eax               ; free space for fr tracks
+    jns .ggt_free_ok
+    xor r14d, r14d
+.ggt_free_ok:
+    xor r10d, r10d              ; i
+    xor r11d, r11d              ; pos
+    xor r15d, r15d              ; right
+    add ecx, esi
+    cmp ecx, r9d
+    jle .ggt_end_ok
+    mov ecx, r9d
+.ggt_end_ok:
+    xor eax, eax
+.ggt_walk:
+    cmp r10d, ecx
+    jge .ggt_walk_done
+    cmp r10d, esi
+    jne .ggt_nl
+    mov eax, r11d
+.ggt_nl:
+    mov edx, [rdi + r10 * 4]
+    test edx, edx
+    jg .ggt_w
+    neg edx
+    imul edx, r14d
+    push rax
+    mov eax, edx
+    xor edx, edx
+    test r13d, r13d
+    jz .ggt_nodiv
+    div r13d
+.ggt_nodiv:
+    mov edx, eax
+    pop rax
+.ggt_w:
+    add r11d, edx
+    mov r15d, r11d
+    add r11d, r8d
+    inc r10d
+    jmp .ggt_walk
+.ggt_walk_done:
+    mov edx, r15d
+    cmp ecx, r9d
+    jl .ggt_ret
+    mov edx, r12d
+.ggt_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
 ; Mirror a grid cell box [x, r) inside the grid container when its direction is RTL.
 ; %1 = x register, %2 = right-edge register. Uses edi, [rbp-52] = orig_left, [rbp-56] = orig_right,
 ; [rbp-760] = container node.
@@ -4838,6 +4924,7 @@ lay_layout_grid:
     mov [rbp - 76], eax         ; row_gap
     mov dword [rbp - 88], 0     ; grid_min_px
     mov dword [rbp - 92], 0     ; grid_col0_px
+    mov qword [rbp - 768], 0    ; CE_GRID_TRACKS list or 0
 
     mov edi, [rbp - 80]
     call css_get_ext
@@ -4860,8 +4947,16 @@ lay_layout_grid:
 .g_chk_c0:
     mov ecx, [rax + CE_GRID_COL0_PX]
     test ecx, ecx
-    jz .g_ext_done
+    jz .g_chk_trk
     mov [rbp - 92], ecx
+.g_chk_trk:
+    mov ecx, [rax + CE_GRID_TRACKS]
+    test ecx, ecx
+    jz .g_ext_done
+    cmp ecx, [rbp - 40]
+    jne .g_ext_done
+    lea rcx, [rax + CE_GRID_TRACKS + 4]
+    mov [rbp - 768], rcx
 .g_ext_done:
 
     mov eax, [rbx + LCTX_LEFT_X]
@@ -5129,6 +5224,22 @@ lay_layout_grid:
     xor esi, esi
 .gmr1_col_ok:
     ; Compute [cell_x (eax), cell_r (edx)] for (col=esi, span=ecx)
+    cmp qword [rbp - 768], 0
+    je .gmr1_legacy
+    push rcx
+    push rsi
+    mov rdi, [rbp - 768]
+    mov edx, [rbp - 56]
+    sub edx, [rbp - 52]         ; avail
+    mov r8d, [rbp - 44]
+    mov r9d, [rbp - 40]
+    call lay_grid_tracks_geom
+    pop rsi
+    pop rcx
+    add eax, [rbp - 52]
+    add edx, [rbp - 52]
+    jmp .gmr1_walk
+.gmr1_legacy:
     cmp dword [rbp - 92], 0
     jle .gmr1_eq
     test esi, esi
@@ -5319,6 +5430,22 @@ lay_layout_grid:
 .gmr2_c0:
     xor esi, esi
 .gmr2_col_ok:
+    cmp qword [rbp - 768], 0
+    je .gmr2_legacy
+    push rcx
+    push rsi
+    mov rdi, [rbp - 768]
+    mov edx, [rbp - 56]
+    sub edx, [rbp - 52]         ; avail
+    mov r8d, [rbp - 44]
+    mov r9d, [rbp - 40]
+    call lay_grid_tracks_geom
+    pop rsi
+    pop rcx
+    add eax, [rbp - 52]
+    add edx, [rbp - 52]
+    jmp .gmr2_walk
+.gmr2_legacy:
     cmp dword [rbp - 92], 0
     jle .gmr2_eq
     test esi, esi
@@ -5468,6 +5595,21 @@ lay_layout_grid:
     mov [rbp - 72], r15d
 
 .g_place:
+    cmp qword [rbp - 768], 0
+    je .g_place_legacy
+    mov rdi, [rbp - 768]
+    mov esi, r15d
+    mov ecx, r14d
+    mov edx, [rbp - 56]
+    sub edx, [rbp - 52]
+    mov r8d, [rbp - 44]
+    mov r9d, [rbp - 40]
+    call lay_grid_tracks_geom
+    add eax, [rbp - 52]
+    add edx, [rbp - 52]
+    mov ecx, edx
+    jmp .gcr_ok
+.g_place_legacy:
     ; Support mixed fixed col0 + flex remaining columns via grid_col0_px!
     cmp dword [rbp - 92], 0
     jle .g_place_eq

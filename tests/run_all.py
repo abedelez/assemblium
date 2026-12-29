@@ -937,6 +937,15 @@ def test_rtl_direction():
          '<div><div style="width:100px;background:#c00;text-align:right">x</div></div>'),
         ("ltr box in rtl page", '<div dir="rtl"><div dir="ltr" style="width:100px;background:#c00">x</div></div>',
          '<div><div style="width:100px;margin-left:auto;background:#c00">x</div></div>'),
+        # Grid track sizes: fixed and weighted tracks (the page is 610 px wide, gap 10).
+        ("grid 1fr 200px", '<div style="width:610px;display:grid;grid-template-columns:1fr 200px;gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("grid 2fr 1fr", '<div style="width:610px;display:grid;grid-template-columns:2fr 1fr;gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("grid minmax tail", '<div style="width:610px;display:grid;grid-template-columns:1fr minmax(0,200px);gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("rtl grid 1fr 200px", '<div dir="rtl" style="width:610px;display:grid;grid-template-columns:1fr 200px;gap:10px"><div style="text-align:left">A</div><div style="text-align:left">B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:200px 1fr;gap:10px"><div style="text-align:left">B</div><div style="text-align:left">A</div></div>'),
         # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
         ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
         ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
@@ -955,7 +964,7 @@ def test_rtl_direction():
         assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
         assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
             "base direction does not change the order of mixed text"
-    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, fixed-width blocks, start/end/left/right, inheritance, inline order)")
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, fixed-width blocks, grid tracks, start/end/left/right, inheritance, inline order)")
 
 
 if __name__ == "__main__":
