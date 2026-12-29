@@ -44,6 +44,7 @@ extern storage_init, sw_intercept_fetch
 extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
 extern ext_match_content_css, ext_match_content_js
 extern alsa_init, wasi_set_wad_path
+extern g_ttf_png_decode
 extern ttf_init, ttf_is_active, ttf_set_load_slot, ttf_web_reset
 extern canvas_reset_all
 extern webgl_reset
@@ -1274,6 +1275,8 @@ assemblium_main:
     jmp .skip_thr
 .init_gfx_thr:
     mov rdi, [rel g_opt_font]
+    lea rax, [rel png_decode]
+    mov [rel g_ttf_png_decode], rax     ; colour emoji decode PNG strikes
     call ttf_init
     mov [rel g_state + BS_TTF_ACTIVE], eax
 

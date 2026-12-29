@@ -1059,6 +1059,102 @@ def test_font_face_family():
     print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
 
 
+def test_emoji_colour():
+    """Colour emoji: the Noto Color Emoji bitmap font, clusters (ZWJ, flags, keycaps, skin tone), VS15/VS16.
+
+    Skipped when the system has no Noto Color Emoji with CBDT/CBLC tables.
+    """
+    import zlib
+    font = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+    if not os.path.exists(font):
+        print("[SKIP] colour emoji: no NotoColorEmoji.ttf on this system")
+        return
+
+    def decode(path):
+        """Minimal PNG reader (8-bit RGB or RGBA, no interlace) -> (w, h, rows of bytes, bytes per pixel)."""
+        data = open(path, "rb").read()
+        pos, idat, w = 8, b"", 0
+        while pos < len(data):
+            n = int.from_bytes(data[pos:pos + 4], "big")
+            kind = data[pos + 4:pos + 8]
+            body = data[pos + 8:pos + 8 + n]
+            if kind == b"IHDR":
+                w, h = int.from_bytes(body[0:4], "big"), int.from_bytes(body[4:8], "big")
+                assert body[8] == 8 and body[9] in (2, 6) and body[12] == 0, "unsupported PNG"
+                bpp = 3 if body[9] == 2 else 4
+            elif kind == b"IDAT":
+                idat += body
+            pos += 12 + n
+        raw, rows, prev = zlib.decompress(idat), [], bytearray(w * bpp)
+        stride = w * bpp
+        for y in range(h):
+            f = raw[y * (stride + 1)]
+            cur = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                if f == 1:
+                    cur[i] = (cur[i] + a) & 255
+                elif f == 2:
+                    cur[i] = (cur[i] + b) & 255
+                elif f == 3:
+                    cur[i] = (cur[i] + ((a + b) >> 1)) & 255
+                elif f == 4:
+                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                    cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+            rows.append(cur)
+            prev = cur
+        return w, h, rows, bpp
+
+    def ink(td, name, body):
+        """-> (colourful pixels, ink bounding box width) of a one-line page."""
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;font-size:40px;background:#fff">%s</body>' % body)
+        r = run_cmd([BIN, "--headless", "--width", "500", "--height", "100", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        w, h, rows, bpp = decode(png)
+        colour, x0, x1 = 0, w, -1
+        for row in rows:
+            for x in range(w):
+                px = row[x * bpp:x * bpp + 3]
+                if min(px) < 200:
+                    x0, x1 = min(x0, x), max(x1, x)
+                if max(px) - min(px) > 60:
+                    colour += 1
+        return colour, (x1 - x0 + 1 if x1 >= 0 else 0)
+
+    with tempfile.TemporaryDirectory() as td:
+        plain, _ = ink(td, "plain", "Hamburgefonstiv")
+        assert plain == 0, "plain text has colour pixels"
+        face, w1 = ink(td, "face", "\U0001F600")
+        assert face > 100, f"emoji is not drawn in colour ({face} colourful pixels)"
+        # a cluster is one glyph: about as wide as one emoji, narrower than its parts
+        tech, wtc = ink(td, "tech", "\U0001F469\u200D\U0001F4BB")
+        parts, wp = ink(td, "parts", "\U0001F469\U0001F4BB")
+        assert tech > 100 and abs(wtc - w1) <= 4, f"ZWJ sequence is not one glyph ({wtc} px, one emoji {w1} px)"
+        assert wp > w1 + 20, f"separate emoji not drawn separately ({wp} px)"
+        _, wf = ink(td, "fam", "\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466")
+        assert abs(wf - w1) <= 4, f"family sequence is not one glyph ({wf} px, one emoji {w1} px)"
+        flag, wfl = ink(td, "flag", "\U0001F1EE\U0001F1F7")
+        assert flag > 100 and abs(wfl - w1) <= 4, f"flag is not one glyph ({wfl} px)"
+        key, wk = ink(td, "key", "1\uFE0F\u20E3")
+        assert key > 100 and abs(wk - w1) <= 4, f"keycap is not one glyph ({wk} px)"
+        _, wh = ink(td, "hand", "\U0001F44D")
+        tone, wt = ink(td, "tone", "\U0001F44D\U0001F3FD")
+        assert tone > 100 and abs(wt - wh) <= 4, f"skin tone is not one glyph ({wt} px, plain hand {wh} px)"
+        # VS16 asks for colour, VS15 for text
+        vs16, _ = ink(td, "vs16", "\u2764\uFE0F")
+        vs15, _ = ink(td, "vs15", "\u2764\uFE0E")
+        assert vs16 > 100 and vs15 == 0, f"VS16 {vs16}, VS15 {vs15}"
+        # emoji inside right-to-left text keep the text in order and draw in colour
+        pe, _ = ink(td, "fa", "\u0633\u0644\u0627\u0645 \U0001F600 \u062F\u0646\u06CC\u0627")
+        assert pe > 100, "emoji inside Persian text is not drawn in colour"
+    print("[PASS] colour emoji: colour glyphs, ZWJ/flag/keycap/skin-tone clusters, VS15/VS16, RTL text")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -1072,6 +1168,7 @@ if __name__ == "__main__":
     test_rtl_direction()
     test_svg_css_paint()
     test_font_face_family()
+    test_emoji_colour()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
