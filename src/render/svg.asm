@@ -6787,6 +6787,7 @@ svg_decode_xml:
 ; Internal: _svg_load_dom_attrs(rdi=doc_ptr, esi=node_idx)
 ; ============================================================================
 _svg_load_dom_attrs:
+    push rsi
     mov dword [rel g_svg_attr_cnt], 0
     mov r8, [rdi + DOC_NODES_PTR]
     movsxd rcx, esi
@@ -6824,7 +6825,47 @@ _svg_load_dom_attrs:
     mov eax, [r11 + ATTR_NEXT]
     jmp .loop
 .done:
+    ; Append fill/stroke/... from style rules after the attributes (rules beat presentation
+    ; attributes; the style attribute is applied last and beats both).
+    pop rsi
+    push rdi
+    mov edi, esi
+    call css_get_ext
+    pop rdi
+    test rax, rax
+    jz .sv_ret
+    lea r8, [rax + CE_SVG_PROPS]
+    lea r9, [rel svp_tab]
+    xor r10d, r10d
+.sv_loop:
+    cmp r10d, 6
+    jae .sv_ret
+    movzx ecx, byte [r9]
+    movzx eax, byte [r8]
+    test eax, eax
+    jz .sv_next
+    mov edx, [rel g_svg_attr_cnt]
+    cmp edx, SVG_MAX_ATTRS
+    jae .sv_ret
+    inc dword [rel g_svg_attr_cnt]
+    shl rdx, 5
+    lea r11, [rel g_svg_attrs]
+    add r11, rdx
+    lea rdx, [r9 + 1]
+    mov [r11 + XA_NPTR], rdx
+    mov [r11 + XA_NLEN], rcx
+    lea rdx, [r8 + 1]
+    mov [r11 + XA_VPTR], rdx
+    mov [r11 + XA_VLEN], rax
+.sv_next:
+    lea r9, [r9 + rcx + 1]
+    add r8, 24
+    inc r10d
+    jmp .sv_loop
+.sv_ret:
     ret
+
+svp_tab: db 4, "fill", 6, "stroke", 12, "stroke-width", 12, "fill-opacity", 14, "stroke-opacity", 9, "fill-rule"
 
 ; ============================================================================
 ; Internal: _svg_walk_dom(rdi=doc_ptr, esi=node_idx)

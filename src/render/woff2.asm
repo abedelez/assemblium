@@ -10,7 +10,7 @@
 
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern brotli_decompress
-extern ttf_load_memory
+extern ttf_load_memory, g_ttf_load_slot
 
 %define WOFF2_MAGIC_LE      0x32464F77      ; 'wOF2' in little-endian memory
 %define WOFF2_HDR_SIZE      48
@@ -52,8 +52,8 @@ woff2_known_tags:
 
 section .bss
 align 8
-g_woff2_active_buf: resq 1
-g_woff2_active_cap: resq 1
+g_woff2_active_buf: resq 16              ; one persistent SFNT buffer per font slot
+g_woff2_active_cap: resq 16
 
 section .text
 
@@ -1611,12 +1611,15 @@ woff2_load:
     jz .fail
 
     ; Persist rebuilt SFNT buffer (free any previously loaded WOFF2 buffer)
-    mov rdi, [rel g_woff2_active_buf]
-    mov rsi, [rel g_woff2_active_cap]
+    mov edx, [rel g_ttf_load_slot]
+    lea r8, [rel g_woff2_active_buf]
+    lea r9, [rel g_woff2_active_cap]
+    mov rdi, [r8 + rdx * 8]
+    mov rsi, [r9 + rdx * 8]
     mov rax, [rbp - W2_SFNT_PTR]
     mov rcx, [rbp - W2_SFNT_CAP]
-    mov [rel g_woff2_active_buf], rax
-    mov [rel g_woff2_active_cap], rcx
+    mov [r8 + rdx * 8], rax
+    mov [r9 + rdx * 8], rcx
     test rdi, rdi
     jz .ret_ok
     call mem_free_pages

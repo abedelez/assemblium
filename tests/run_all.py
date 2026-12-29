@@ -836,6 +836,329 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def test_persian_shaping():
+    """Persian letters join, ZWNJ breaks joining and is not drawn, digits stay left-to-right.
+
+    Each case renders plain text and the same text written with explicit
+    Arabic Presentation Forms. Both screenshots must be byte-identical.
+    """
+    cases = [
+        # (name, plain text, explicit presentation forms in logical order)
+        ("KEHEH+TEH+ALEF+BEH", "\u06A9\u062A\u0627\u0628", "\uFB90\uFE98\uFE8E\uFE8F"),
+        ("MEEM+FARSI YEH", "\u0645\u06CC", "\uFEE3\uFBFD"),
+        ("PEH+DAL+REH", "\u067E\u062F\u0631", "\uFB58\uFEAA\uFEAD"),
+        ("TCHEH+ALEF+FARSI YEH", "\u0686\u0627\u06CC", "\uFB7C\uFE8E\uFBFC"),
+        ("GAF+LAM", "\u06AF\u0644", "\uFB94\uFEDE"),
+        ("JEH+ALEF+LAM+HEH", "\u0698\u0627\u0644\u0647", "\uFB8A\uFE8D\uFEDF\uFEEA"),
+        ("ZWNJ between two BEH", "\u0628\u200C\u0628", "\uFE8F\uFE8F"),
+        ("ZWNJ after FARSI YEH", "\u0645\u06CC\u200C\u062E", "\uFEE3\uFBFD\uFEA5"),
+        ("ZWNJ in two-part word", "\u062F\u0627\u0646\u0634\u200C\u0622\u0645\u0648\u0632",
+         "\uFEA9\uFE8D\uFEE7\uFEB6\uFE81\uFEE3\uFEEE\uFEAF"),
+    ]
+
+    def shot(td, name, text):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body dir="rtl" '
+                    'style="margin:10px;background:#fff;font-size:40px"><p>%s</p></body>' % text)
+        r = run_cmd([BIN, "--headless", "--width", "400", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, plain, forms) in enumerate(cases):
+            a = shot(td, f"plain{i}", plain)
+            b = shot(td, f"forms{i}", forms)
+            assert a == b, f"Persian shaping differs from presentation forms: {name}"
+        # Persian digits keep their order inside a right-to-left run.
+        digits = shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3")
+        reversed_digits = shot(td, "digits_rev", "\u0635 \u06F3\u06F2\u06F1")
+        assert digits != reversed_digits, "Persian digit order is not visible in the output"
+        assert shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3") == digits
+    print(f"[PASS] Persian shaping: {len(cases)} word cases (letter joining, ZWNJ) match presentation forms; digits keep order")
+
+
+def test_rtl_direction():
+    """dir / direction set the base direction; text-align is separate; mixed runs follow the base.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    A = "\u0633\u0644\u0627\u0645"          # Arabic word, logical order
+    B = "\u062F\u0646\u06CC\u0627"          # Persian word, logical order
+
+    def shot(td, name, body, style=""):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;background:#fff;'
+                    'font-size:30px;%s">%s</body>' % (style, body))
+        r = run_cmd([BIN, "--headless", "--width", "560", "--height", "130", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    mixed_rtl = f"{A} hello {B}"           # logical text of an RTL paragraph
+    mixed_visual = f"{B} hello {A}"        # the same line read from the left, in an LTR paragraph
+    cases = [
+        # Direction decides the order of mixed runs; text-align:left keeps the box position equal.
+        ("mixed order", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>', f"<p>{mixed_visual}</p>"),
+        # Direction alone moves the line to the right edge (text-align:start).
+        ("rtl starts at right", '<p dir="rtl">hello</p>', '<p style="text-align:right">hello</p>'),
+        # text-align is independent of direction.
+        ("rtl + left", '<p dir="rtl" style="text-align:left">hello</p>', "<p>hello</p>"),
+        ("ltr + right", '<p dir="ltr" style="text-align:right">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + end", '<p dir="rtl" style="text-align:end">hello</p>', "<p>hello</p>"),
+        ("ltr + end", '<p style="text-align:end">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + start", '<p dir="rtl" style="text-align:start">hello</p>', '<p style="text-align:right">hello</p>'),
+        # The direction is inherited, and CSS and the attribute agree.
+        ("inherited", '<div dir="rtl"><p>hello</p></div>', '<p dir="rtl">hello</p>'),
+        ("css direction", '<p style="direction:rtl">hello</p>', '<p dir="rtl">hello</p>'),
+        ("ltr inside rtl", '<div dir="rtl"><p dir="ltr">hello</p></div>', "<p>hello</p>"),
+        # A grid (the column count shares bytes with other node data) must stay left-to-right.
+        ("grid stays ltr", '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p>hello abc</p></div><div>x</div></div>',
+         '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p style="text-align:left">hello abc</p></div><div>x</div></div>'),
+        # RTL containers: grid tracks and flex items start at the right edge.
+        ("rtl grid order", '<div dir="rtl" style="display:grid;grid-template-columns:1fr 1fr"><div style="text-align:left">A</div><div style="text-align:left">B</div></div>',
+         '<div style="display:grid;grid-template-columns:1fr 1fr"><div style="text-align:left">B</div><div style="text-align:left">A</div></div>'),
+        ("rtl flex row", '<div dir="rtl" style="display:flex;gap:10px"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px;justify-content:flex-end"><div>3</div><div>2</div><div>1</div></div>'),
+        ("rtl flex end", '<div dir="rtl" style="display:flex;gap:10px;justify-content:flex-end"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px"><div>3</div><div>2</div><div>1</div></div>'),
+        ("row-reverse in rtl", '<div dir="rtl" style="display:flex;gap:10px;flex-direction:row-reverse"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px"><div>1</div><div>2</div><div>3</div></div>'),
+        # RTL containing block: a block with a fixed width sits at the right edge.
+        ("rtl fixed width", '<div dir="rtl"><div style="width:100px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;background:#c00;text-align:right">x</div></div>'),
+        ("rtl fixed margins", '<div dir="rtl"><div style="width:100px;margin-left:20px;margin-right:40px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;margin-right:40px;background:#c00;text-align:right">x</div></div>'),
+        ("rtl margin-right auto", '<div dir="rtl"><div style="width:100px;margin-right:auto;background:#c00">x</div></div>',
+         '<div><div style="width:100px;background:#c00;text-align:right">x</div></div>'),
+        ("ltr box in rtl page", '<div dir="rtl"><div dir="ltr" style="width:100px;background:#c00">x</div></div>',
+         '<div><div style="width:100px;margin-left:auto;background:#c00">x</div></div>'),
+        # Grid track sizes: fixed and weighted tracks (the page is 610 px wide, gap 10).
+        ("grid 1fr 200px", '<div style="width:610px;display:grid;grid-template-columns:1fr 200px;gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("grid 2fr 1fr", '<div style="width:610px;display:grid;grid-template-columns:2fr 1fr;gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("grid minmax tail", '<div style="width:610px;display:grid;grid-template-columns:1fr minmax(0,200px);gap:10px"><div>A</div><div>B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:400px 1fr;gap:10px"><div>A</div><div>B</div></div>'),
+        ("rtl grid 1fr 200px", '<div dir="rtl" style="width:610px;display:grid;grid-template-columns:1fr 200px;gap:10px"><div style="text-align:left">A</div><div style="text-align:left">B</div></div>',
+         '<div style="width:610px;display:grid;grid-template-columns:200px 1fr;gap:10px"><div style="text-align:left">B</div><div style="text-align:left">A</div></div>'),
+        # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
+        ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
+        ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
+        # A neutral between Latin text and RTL text takes the base direction.
+        ("colon after Latin", f'<p dir="rtl" style="text-align:left">abc: {A}</p>', f"<p>{A} :abc</p>"),
+        # Inline boxes run right to left too: bold + plain swap places.
+        ("inline order", '<p dir="rtl" style="text-align:left"><b>one</b> two</p>',
+         '<p><span>two</span> <b>one</b></p>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html)
+            b = shot(td, f"b{i}", b_html)
+            assert a == b, f"RTL direction/alignment mismatch: {name}"
+        # The cases must differ from each other, so the test is not vacuous.
+        assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
+        assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
+            "base direction does not change the order of mixed text"
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, fixed-width blocks, grid tracks, start/end/left/right, inheritance, inline order)")
+
+
+def test_svg_css_paint():
+    """fill, stroke and related properties from style rules paint like the presentation attributes.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    def shot(td, name, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;background:#fff">%s</body>' % body)
+        r = run_cmd([BIN, "--headless", "--width", "240", "--height", "240", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    svg = '<svg width="200" height="200" viewBox="-110 -110 220 220">%s</svg>'
+    cases = [
+        ("inherited from a group", "<style>.g{fill:none;stroke:#000}</style>" + svg % '<g class="g"><circle r="100"/></g>',
+         svg % '<g fill="none" stroke="#000"><circle r="100"/></g>'),
+        ("descendant selector", "<style>svg circle{fill:none;stroke:red}</style>" + svg % '<circle r="100"/>',
+         svg % '<circle r="100" fill="none" stroke="red"/>'),
+        ("stroke width", "<style>.s{fill:none;stroke:#00a;stroke-width:6}</style>" + svg % '<circle class="s" r="80"/>',
+         svg % '<circle r="80" fill="none" stroke="#00a" stroke-width="6"/>'),
+        ("fill opacity", "<style>.f{fill:#fc0;stroke:#06c;stroke-width:4;fill-opacity:.5}</style>" + svg % '<circle class="f" r="80"/>',
+         svg % '<circle r="80" fill="#fc0" stroke="#06c" stroke-width="4" fill-opacity=".5"/>'),
+        ("rule beats attribute", "<style>.e{fill:#e33}</style>" + svg % '<circle class="e" fill="#0a0" r="80"/>',
+         svg % '<circle r="80" fill="#e33"/>'),
+        ("style attribute beats rule", "<style>.e{fill:#e33}</style>" + svg % '<circle class="e" style="fill:#00f" r="80"/>',
+         svg % '<circle r="80" fill="#00f"/>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html)
+            b = shot(td, f"b{i}", b_html)
+            assert a == b, f"SVG CSS paint mismatch: {name}"
+        assert shot(td, "x1", svg % '<circle r="100"/>') != shot(td, "x2", svg % '<circle r="100" fill="none" stroke="red"/>'), \
+            "fill/stroke have no effect"
+    print(f"[PASS] SVG CSS paint: {len(cases)} cases (fill, stroke, stroke-width, fill-opacity, inheritance, cascade order)")
+
+
+def test_font_face_family():
+    """A web font (@font-face) applies only to text whose font-family names it.
+
+    Uses the DejaVu fonts that the renderer already needs. The checks compare screenshots.
+    """
+    d = "file:///usr/share/fonts/truetype/dejavu/"
+    serif, serif_b = d + "DejaVuSerif.ttf", d + "DejaVuSerif-Bold.ttf"
+    mono = d + "DejaVuSansMono.ttf"
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;font-size:26px;background:#fff}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "200", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    def face(fam, url, weight=None):
+        w = f"font-weight:{weight};" if weight else ""
+        return '@font-face{font-family:%s;%ssrc:url(%s) format("truetype")}' % (fam, w, url)
+
+    text = "Hamburgefonstiv 0123"
+    plain = f"<p>{text}</p>"
+    with tempfile.TemporaryDirectory() as td:
+        base = shot(td, "base", "", plain)
+        # 1. a face that no text uses changes nothing
+        assert shot(td, "unused", face("Zzz", serif), plain) == base, "unused @font-face changed other text"
+        # 2. a face applies to its own family only
+        used = shot(td, "used", face("Fa", serif) + ".w{font-family:Fa}", f'<p class="w">{text}</p>')
+        assert used != base, "font-family did not select the web font"
+        mixed = shot(td, "mixed", face("Fa", serif) + ".w{font-family:Fa}", f'<p class="w">{text}</p>' + plain)
+        assert mixed != used and mixed != base, "mixed page unexpected"
+        # 3. two families map to different fonts, and the last rule does not win
+        two_a = shot(td, "two_a", face("Fa", serif) + face("Fb", mono) + ".a{font-family:Fa}", f'<p class="a">{text}</p>')
+        two_b = shot(td, "two_b", face("Fa", serif) + face("Fb", mono) + ".b{font-family:Fb}", f'<p class="b">{text}</p>')
+        assert two_a == used, "first family lost to the last rule"
+        assert two_a != two_b, "families look the same"
+        # 4. names match without regard to case and quotes; the first name of a list counts
+        for name, css in (("case", ".w{font-family:\"FA\"}"), ("list", ".w{font-family:'Fa', sans-serif}")):
+            assert shot(td, name, face("Fa", serif) + css, f'<p class="w">{text}</p>') == used, f"family name match: {name}"
+        # 5. weight: a bold face is used for bold text of its family
+        wb = shot(td, "wb", face("Fw", serif) + face("Fw", serif_b, 700) + ".w{font-family:Fw;font-weight:700}", f'<p class="w">{text}</p>')
+        ref = shot(td, "wref", face("Fr", serif_b) + ".w{font-family:Fr}", f'<p class="w">{text}</p>')
+        assert wb == ref, "bold text of a family did not use its bold face"
+        wr = shot(td, "wr", face("Fw", serif) + face("Fw", serif_b, 700) + ".w{font-family:Fw}", f'<p class="w">{text}</p>')
+        assert wr == used, "regular text of a family used the bold face"
+    print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
+
+
+def test_emoji_colour():
+    """Colour emoji: the Noto Color Emoji bitmap font, clusters (ZWJ, flags, keycaps, skin tone), VS15/VS16.
+
+    Skipped when the system has no Noto Color Emoji with CBDT/CBLC tables.
+    """
+    import zlib
+    font = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"
+    if not os.path.exists(font):
+        print("[SKIP] colour emoji: no NotoColorEmoji.ttf on this system")
+        return
+
+    def decode(path):
+        """Minimal PNG reader (8-bit RGB or RGBA, no interlace) -> (w, h, rows of bytes, bytes per pixel)."""
+        data = open(path, "rb").read()
+        pos, idat, w = 8, b"", 0
+        while pos < len(data):
+            n = int.from_bytes(data[pos:pos + 4], "big")
+            kind = data[pos + 4:pos + 8]
+            body = data[pos + 8:pos + 8 + n]
+            if kind == b"IHDR":
+                w, h = int.from_bytes(body[0:4], "big"), int.from_bytes(body[4:8], "big")
+                assert body[8] == 8 and body[9] in (2, 6) and body[12] == 0, "unsupported PNG"
+                bpp = 3 if body[9] == 2 else 4
+            elif kind == b"IDAT":
+                idat += body
+            pos += 12 + n
+        raw, rows, prev = zlib.decompress(idat), [], bytearray(w * bpp)
+        stride = w * bpp
+        for y in range(h):
+            f = raw[y * (stride + 1)]
+            cur = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                if f == 1:
+                    cur[i] = (cur[i] + a) & 255
+                elif f == 2:
+                    cur[i] = (cur[i] + b) & 255
+                elif f == 3:
+                    cur[i] = (cur[i] + ((a + b) >> 1)) & 255
+                elif f == 4:
+                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                    cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+            rows.append(cur)
+            prev = cur
+        return w, h, rows, bpp
+
+    def ink(td, name, body):
+        """-> (colourful pixels, ink bounding box width) of a one-line page."""
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;font-size:40px;background:#fff">%s</body>' % body)
+        r = run_cmd([BIN, "--headless", "--width", "500", "--height", "100", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        w, h, rows, bpp = decode(png)
+        colour, x0, x1 = 0, w, -1
+        for row in rows:
+            for x in range(w):
+                px = row[x * bpp:x * bpp + 3]
+                if min(px) < 200:
+                    x0, x1 = min(x0, x), max(x1, x)
+                if max(px) - min(px) > 60:
+                    colour += 1
+        return colour, (x1 - x0 + 1 if x1 >= 0 else 0)
+
+    with tempfile.TemporaryDirectory() as td:
+        plain, _ = ink(td, "plain", "Hamburgefonstiv")
+        assert plain == 0, "plain text has colour pixels"
+        face, w1 = ink(td, "face", "\U0001F600")
+        assert face > 100, f"emoji is not drawn in colour ({face} colourful pixels)"
+        # a cluster is one glyph: about as wide as one emoji, narrower than its parts
+        tech, wtc = ink(td, "tech", "\U0001F469\u200D\U0001F4BB")
+        parts, wp = ink(td, "parts", "\U0001F469\U0001F4BB")
+        assert tech > 100 and abs(wtc - w1) <= 4, f"ZWJ sequence is not one glyph ({wtc} px, one emoji {w1} px)"
+        assert wp > w1 + 20, f"separate emoji not drawn separately ({wp} px)"
+        _, wf = ink(td, "fam", "\U0001F468\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466")
+        assert abs(wf - w1) <= 4, f"family sequence is not one glyph ({wf} px, one emoji {w1} px)"
+        flag, wfl = ink(td, "flag", "\U0001F1EE\U0001F1F7")
+        assert flag > 100 and abs(wfl - w1) <= 4, f"flag is not one glyph ({wfl} px)"
+        key, wk = ink(td, "key", "1\uFE0F\u20E3")
+        assert key > 100 and abs(wk - w1) <= 4, f"keycap is not one glyph ({wk} px)"
+        _, wh = ink(td, "hand", "\U0001F44D")
+        tone, wt = ink(td, "tone", "\U0001F44D\U0001F3FD")
+        assert tone > 100 and abs(wt - wh) <= 4, f"skin tone is not one glyph ({wt} px, plain hand {wh} px)"
+        # a text-default symbol with a skin tone is an emoji even without VS16
+        _, wv = ink(td, "peace16", "\u270C\uFE0F")
+        peace, wpc = ink(td, "peace", "\u270C\U0001F3FD")
+        assert peace > 100 and abs(wpc - wv) <= 4, f"symbol + skin tone is not one glyph ({wpc} px, with VS16 {wv} px)"
+        # VS16 asks for colour, VS15 for text
+        vs16, _ = ink(td, "vs16", "\u2764\uFE0F")
+        vs15, _ = ink(td, "vs15", "\u2764\uFE0E")
+        assert vs16 > 100 and vs15 == 0, f"VS16 {vs16}, VS15 {vs15}"
+        # emoji inside right-to-left text keep the text in order and draw in colour
+        pe, _ = ink(td, "fa", "\u0633\u0644\u0627\u0645 \U0001F600 \u062F\u0646\u06CC\u0627")
+        assert pe > 100, "emoji inside Persian text is not drawn in colour"
+    print("[PASS] colour emoji: colour glyphs, ZWJ/flag/keycap/skin-tone clusters, VS15/VS16, RTL text")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -845,6 +1168,11 @@ if __name__ == "__main__":
     test_wayland_wire()
     test_local_http_js_fetch_json_dom_media()
     test_ttf_svg_gif_grid_find()
+    test_persian_shaping()
+    test_rtl_direction()
+    test_svg_css_paint()
+    test_font_face_family()
+    test_emoji_colour()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

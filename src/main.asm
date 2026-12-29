@@ -25,7 +25,7 @@ extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_h
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
-extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
+extern css_apply_document, css_parse_external_sheet, css_font_face_entry, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
@@ -44,7 +44,8 @@ extern storage_init, sw_intercept_fetch
 extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
 extern ext_match_content_css, ext_match_content_js
 extern alsa_init, wasi_set_wad_path
-extern ttf_init, ttf_is_active
+extern g_ttf_png_decode
+extern ttf_init, ttf_is_active, ttf_set_load_slot, ttf_web_reset
 extern canvas_reset_all
 extern webgl_reset
 extern webgpu_reset, webgpu_get_jit_count, webgpu_get_jit_entry
@@ -1274,6 +1275,8 @@ assemblium_main:
     jmp .skip_thr
 .init_gfx_thr:
     mov rdi, [rel g_opt_font]
+    lea rax, [rel png_decode]
+    mov [rel g_ttf_png_decode], rax     ; colour emoji decode PNG strikes
     call ttf_init
     mov [rel g_state + BS_TTF_ACTIVE], eax
 
@@ -2866,23 +2869,32 @@ browser_navigate_ex:
     mov rdi, rbx
     call browser_render_inline_svgs
 
-    ; Load @font-face WOFF/TTF web font if declared in CSS (unless --block-fonts)
+    ; Load the @font-face web fonts declared in CSS (unless --block-fonts). Each face goes to
+    ; its own font slot; text picks a face by font-family (see ttf.asm).
+    call ttf_web_reset
     test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_FONT
     jnz .skip_webfont_outer
     sub rsp, URL_MAX_LEN + RESP_SIZE + 544
-    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
-    mov esi, 512
-    call css_get_fontface_url
-    test eax, eax
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 520], 0     ; face index
+.wf_next:
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    call css_font_face_entry
+    test rax, rax
     jz .no_webfont
-    mov edx, eax
+    mov ecx, [rax + 12]
+    mov [rsp + URL_MAX_LEN + RESP_SIZE + 524], ecx         ; url length
+    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    lea rsi, [rax + 16]
+    mov rdx, rcx
+    call mem_copy
+    mov edx, [rsp + URL_MAX_LEN + RESP_SIZE + 524]
     lea rdi, [rbx + BS_CUR_URL]
     lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
     mov rcx, rsp
     mov r8d, URL_MAX_LEN
     call url_resolve
     test rax, rax
-    jle .no_webfont
+    jle .wf_skip
     mov rdi, rsp
     mov rsi, rax
     mov edx, HTTP_GET
@@ -2891,9 +2903,16 @@ browser_navigate_ex:
     lea r9, [rsp + URL_MAX_LEN]
     call http_fetch
     test rax, rax
-    js .no_webfont
+    js .wf_skip
     cmp dword [rsp + URL_MAX_LEN + RESP_STATUS], 200
     jne .wf_free
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    call css_font_face_entry
+    mov esi, [rax + 4]                                     ; family id
+    mov edx, [rax + 8]                                     ; bold
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    add edi, 7                                             ; TF_SLOT_WEB0
+    call ttf_set_load_slot
     mov rdi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
     mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
     cmp rsi, 4
@@ -2911,7 +2930,12 @@ browser_navigate_ex:
 .wf_free:
     lea rdi, [rsp + URL_MAX_LEN]
     call http_response_free
+.wf_skip:
+    inc dword [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    jmp .wf_next
 .no_webfont:
+    xor edi, edi
+    call ttf_set_load_slot                                 ; load target back to slot 0
     add rsp, URL_MAX_LEN + RESP_SIZE + 544
 .skip_webfont_outer:
 

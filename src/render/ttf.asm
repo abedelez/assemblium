@@ -7,10 +7,11 @@
 %include "abi.inc"
 
 extern sys_openat, sys_fstat, sys_mmap, sys_close
-extern mem_alloc_pages, mem_zero
+extern mem_alloc_pages, mem_free_pages, mem_zero
 
 %define TTF_CACHE_SLOTS     1024
-%define TTF_SLOT_SIZE       8192
+%define TTF_SLOT_SIZE       32768
+%define EMOJI_BASE          0x10E000    ; emoji cluster = EMOJI_BASE + glyph id
 %define TTF_SLOT_HDR        32
 %define TTF_SLOT_MAX_PIX    (TTF_SLOT_SIZE - TTF_SLOT_HDR)
 %define TTF_SCRATCH_SIZE    (384 * 1024)
@@ -19,7 +20,9 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       7
+%define TTF_MAX_FONTS       15
+%define TF_SLOT_WEB0        7           ; web @font-face slots 7..14
+%define TTF_WEB_SLOTS       8
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -167,9 +170,22 @@ ttf_arabic_forms:
     dw 0xFEEF, 0xFEF0, 0x0000, 0x0000   ; 0x0649 ALEF MAKSURA (R)
     dw 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4   ; 0x064A YEH (D)
 
+; Persian letters outside U+0621..U+064A (Presentation Forms-A).
+; Same entry layout: dw isolated, final, initial, medial.
+; The index in this table is the index returned by _ttf_persian_index.
+align 2
+ttf_persian_forms:
+    dw 0xFB56, 0xFB57, 0xFB58, 0xFB59   ; 0 0x067E PEH (D)
+    dw 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D   ; 1 0x0686 TCHEH (D)
+    dw 0xFB8A, 0xFB8B, 0x0000, 0x0000   ; 2 0x0698 JEH (R)
+    dw 0xFB8E, 0xFB8F, 0xFB90, 0xFB91   ; 3 0x06A9 KEHEH (D)
+    dw 0xFB92, 0xFB93, 0xFB94, 0xFB95   ; 4 0x06AF GAF (D)
+    dw 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF   ; 5 0x06CC FARSI YEH (D)
+
 section .bss
 align 8
 g_ttf_active:       resd 1
+g_ttf_base_rtl:     resb 1          ; 1 = paragraph base direction is RTL (set by layout while drawing a text item)
 g_ttf_units_per_em: resd 1
 g_ttf_loca_fmt:     resd 1
 g_ttf_num_glyphs:   resd 1
@@ -180,6 +196,9 @@ g_ttf_cmap4_segs:   resd 1
 g_ttf_cmap12_groups: resd 1
 g_ttf_font_cnt:     resd 1
 g_ttf_style:        resd 1
+g_ttf_load_slot:    resd 1                  ; slot that ttf_load_memory fills (0 = primary)
+g_ttf_web_fam:      resb TTF_WEB_SLOTS      ; family id of each web slot
+g_ttf_web_bold:     resb TTF_WEB_SLOTS      ; 1 if the face is bold
 g_ttf_clip_active:  resd 1
 g_ttf_clip_x0:      resd 1
 g_ttf_clip_y0:      resd 1
@@ -215,10 +234,11 @@ g_ttf_max_y:        resq 1
 
 section .text
 
-global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
+global g_ttf_png_decode
+global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats, ttf_set_load_slot, ttf_web_reset, g_ttf_load_slot
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
-global ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
+global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
 global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
 
@@ -416,10 +436,11 @@ ttf_is_active:
 
 ; ============================================================================
 ; ttf_set_style(edi=style_flags)
-; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif
+; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif,
+; bits 4..7 = web font family id (0 = none)
 ; ============================================================================
 ttf_set_style:
-    and edi, 15
+    and edi, 0xFF
     mov [rel g_ttf_style], edi
     ret
 
@@ -681,10 +702,13 @@ _ttf_parse_sfnt_into:
     je .fail
     cmp qword [rsp + 40], 0
     je .fail
+    cmp byte [rel g_ttf_relaxed], 0
+    jne .no_outlines_ok         ; colour bitmap font: no loca/glyf
     cmp qword [rsp + 56], 0
     je .fail
     cmp qword [rsp + 72], 0
     je .fail
+.no_outlines_ok:
 
     ; Parse head
     mov r8, [rsp + 0]
@@ -944,7 +968,10 @@ _ttf_ensure_buffers:
 ; ============================================================================
 ttf_load_memory:
     push rbx
+    mov eax, [rel g_ttf_load_slot]
+    imul eax, eax, TF_STRUCT_SIZE
     lea rbx, [rel g_ttf_fonts]
+    add rbx, rax
     mov rdx, rbx
     call _ttf_parse_sfnt_into
     test eax, eax
@@ -966,6 +993,53 @@ ttf_load_memory:
 .fail:
     xor eax, eax
     pop rbx
+    ret
+
+; ============================================================================
+; ttf_set_load_slot(edi=slot, esi=family id, edx=bold)
+; Selects the font slot that the next ttf_load_memory fills. For a web slot
+; (TF_SLOT_WEB0..) it also records the family id and the weight of the face.
+; ============================================================================
+ttf_set_load_slot:
+    mov [rel g_ttf_load_slot], edi
+    sub edi, TF_SLOT_WEB0
+    jb .r
+    cmp edi, TTF_WEB_SLOTS
+    jae .r
+    lea rax, [rel g_ttf_web_fam]
+    mov [rax + rdi], sil
+    lea rax, [rel g_ttf_web_bold]
+    mov [rax + rdi], dl
+.r:
+    ret
+
+; ============================================================================
+; ttf_web_reset()
+; Drops the web fonts of the previous page: the web slots become inactive and,
+; if any was active, the glyph cache is cleared. Load target goes back to slot 0.
+; ============================================================================
+ttf_web_reset:
+    mov dword [rel g_ttf_load_slot], 0
+    lea rdx, [rel g_ttf_fonts + TF_SLOT_WEB0 * TF_STRUCT_SIZE]
+    xor eax, eax                ; any active
+    mov ecx, TTF_WEB_SLOTS
+.lp:
+    cmp dword [rdx + TF_ACTIVE], 0
+    je .nx
+    mov dword [rdx + TF_ACTIVE], 0
+    mov eax, 1
+.nx:
+    add rdx, TF_STRUCT_SIZE
+    dec ecx
+    jnz .lp
+    test eax, eax
+    jz .r
+    cmp qword [rel g_ttf_cache_ptr], 0
+    je .r
+    sub rsp, 8
+    call _ttf_ensure_buffers
+    add rsp, 8
+.r:
     ret
 
 ; ============================================================================
@@ -2475,7 +2549,7 @@ _ttf_get_glyph_slot:
 
     ; Pack style_key into high 16 bits of cache key: key_px = (style << 16) | px_size
     mov edx, [rel g_ttf_style]
-    and edx, 7
+    and edx, 0xFF
     mov eax, edx
     shl eax, 16
     or eax, r13d                ; eax = key_px
@@ -2489,7 +2563,7 @@ _ttf_get_glyph_slot:
     xor eax, edx
     and eax, TTF_CACHE_SLOTS - 1
 
-    shl rax, 13                 ; * 8192 (TTF_SLOT_SIZE)
+    shl rax, 15                 ; * 32768 (TTF_SLOT_SIZE)
     add rax, [rel g_ttf_cache_ptr]
     mov rbx, rax                ; slot_ptr
 
@@ -2509,11 +2583,83 @@ _ttf_get_glyph_slot:
 
 .miss:
     inc qword [rel g_ttf_cache_misses]
+    cmp r12d, EMOJI_BASE
+    jb .miss_text
+    sub rsp, 8                  ; 3 pushes + key_px + ret = 40; +8 -> aligned
+    mov rdi, rbx
+    lea esi, [r12 - EMOJI_BASE]
+    mov edx, r13d
+    call _ttf_emoji_fill_slot
+    add rsp, 8
+    pop rcx                     ; key_px
+    mov [rbx + TSLOT_CP], r12d
+    mov [rbx + TSLOT_PX], ecx
+    mov rax, rbx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.miss_text:
     ; Select style-preferred font slot search order table
     push r14
     push r15
     sub rsp, 8                  ; align stack: 3 + 1 + 2 pushes = 6 (even) + 8 = aligned!
     lea r14, [rel g_ttf_fonts]
+    ; Web family (style bits 4..7): try its faces first, the face with the wanted weight
+    ; before the others; if none has the glyph, use the normal order below.
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    jz .no_web
+    push 0                      ; candidate font ptr (any weight)
+    push 0                      ; candidate glyph id
+    xor r15d, r15d              ; web slot index
+.web_lp:
+    lea rcx, [rel g_ttf_web_fam]
+    movzx edx, byte [rcx + r15]
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    cmp edx, eax
+    jne .web_next
+    lea eax, [r15 + TF_SLOT_WEB0]
+    imul rdx, rax, TF_STRUCT_SIZE
+    lea rdi, [r14 + rdx]
+    cmp dword [rdi + TF_ACTIVE], 0
+    je .web_next
+    mov esi, r12d
+    push rdi
+    sub rsp, 8
+    call _ttf_find_glyph_in_font
+    add rsp, 8
+    pop rdi
+    test eax, eax
+    jz .web_next
+    lea rcx, [rel g_ttf_web_bold]
+    movzx edx, byte [rcx + r15]
+    mov ecx, [rel g_ttf_style]
+    and ecx, 1
+    cmp edx, ecx
+    je .web_exact
+    cmp qword [rsp + 8], 0
+    jne .web_next
+    mov [rsp + 8], rdi
+    mov [rsp], rax
+.web_next:
+    inc r15d
+    cmp r15d, TTF_WEB_SLOTS
+    jb .web_lp
+    mov rdx, [rsp + 8]
+    mov rax, [rsp]
+    add rsp, 16
+    test rdx, rdx
+    jnz .fb_done
+    jmp .no_web
+.web_exact:
+    mov rdx, rdi
+    add rsp, 16
+    jmp .fb_done
+.no_web:
     mov eax, [rel g_ttf_style]
     test eax, TTF_STYLE_MONO
     jnz .ord_mono
@@ -2607,6 +2753,33 @@ _ttf_has_bidi_bytes:
     ret
 
 ; ============================================================================
+; Internal: _ttf_persian_index(edi=cp) -> eax (index in ttf_persian_forms, or -1)
+; Persian letters that are not in U+0621..U+064A. Changes only eax.
+; ============================================================================
+_ttf_persian_index:
+    mov eax, 0
+    cmp edi, 0x067E
+    je .ret
+    mov eax, 1
+    cmp edi, 0x0686
+    je .ret
+    mov eax, 2
+    cmp edi, 0x0698
+    je .ret
+    mov eax, 3
+    cmp edi, 0x06A9
+    je .ret
+    mov eax, 4
+    cmp edi, 0x06AF
+    je .ret
+    mov eax, 5
+    cmp edi, 0x06CC
+    je .ret
+    mov eax, -1
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: _ttf_ar_join_class(edi=cp) -> eax
 ;   0 = non-joining, 1 = right-joining, 2 = dual-joining, 3 = transparent mark
 ; ============================================================================
@@ -2619,9 +2792,9 @@ _ttf_ar_join_class:
     je .trans
 .chk_letter:
     cmp edi, 0x0621
-    jb .none
+    jb .chk_persian
     cmp edi, 0x064A
-    ja .none
+    ja .chk_persian
     sub edi, 0x0621
     lea r8, [rel ttf_arabic_forms]
     cmp word [r8 + rdi * 8 + 4], 0
@@ -2631,6 +2804,16 @@ _ttf_ar_join_class:
 .none:
     xor eax, eax
     ret
+.chk_persian:
+    call _ttf_persian_index     ; edi = cp (unchanged on this path)
+    test eax, eax
+    js .none
+    lea r8, [rel ttf_persian_forms]
+    cmp word [r8 + rax * 8 + 4], 0
+    jne .dual
+    cmp word [r8 + rax * 8 + 2], 0
+    jne .right
+    jmp .none
 .right:
     mov eax, 1
     ret
@@ -2674,6 +2857,8 @@ _ttf_is_rtl:
 ; Internal: _ttf_is_bidi_neutral(edi=cp) -> eax (1 if space/punctuation)
 ; ============================================================================
 _ttf_is_bidi_neutral:
+    cmp edi, EMOJI_BASE
+    jae .yes                    ; emoji take the direction of their surroundings
     cmp edi, 0x20
     jb .no
     cmp edi, 0x2F
@@ -2739,11 +2924,87 @@ _ttf_mirror_bracket:
     ret
 
 ; ============================================================================
+; Internal: _ttf_rev_range(rsi=cps, ecx=lo, edx=hi)
+; Reverses cps[lo..hi] in place and mirrors paired brackets. Clobbers eax, edi, ecx, edx, r8d.
+; ============================================================================
+_ttf_rev_range:
+.lp:
+    cmp ecx, edx
+    jge .mid
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov r8d, eax
+    mov edi, [rsi + rdx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+    mov [rsi + rdx * 4], r8d
+    inc ecx
+    dec edx
+    jmp .lp
+.mid:
+    jne .ret
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+.ret:
+    ret
+
+; ============================================================================
+; Internal: _ttf_bidi_class(edi=cp) -> eax: 0 neutral, 1 strong LTR (letter), 2 number, 3 strong RTL
+; Numbers: ASCII digits, U+0660..U+0669 and U+06F0..U+06F9.
+; ============================================================================
+_ttf_bidi_class:
+    cmp edi, EMOJI_BASE
+    jae .neutral
+    mov eax, edi
+    sub eax, 0x30
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x0660
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x06F0
+    cmp eax, 9
+    jbe .digit
+    cmp edi, 0x00AB
+    je .neutral
+    cmp edi, 0x00BB
+    je .neutral
+    lea eax, [rdi - 0x2000]
+    cmp eax, 0x6F
+    jbe .neutral                ; general punctuation (dashes, quotes, ZW chars)
+    push rdi
+    call _ttf_is_rtl
+    pop rdi
+    test eax, eax
+    jnz .rtl
+    push rdi
+    call _ttf_is_bidi_neutral
+    pop rdi
+    test eax, eax
+    jnz .neutral
+    mov eax, 1
+    ret
+.digit:
+    mov eax, 2
+    ret
+.rtl:
+    mov eax, 3
+    ret
+.neutral:
+    xor eax, eax
+    ret
+
+; ============================================================================
 ; ttf_shape_bidi(rdi=src_utf8, rsi=src_len, rdx=out_codepoints_u32, ecx=max_cps)
 ; -> eax = num_cps
 ; Pure-ASM Unicode BiDi + Arabic Contextual Shaper:
 ; - Fast path when all bytes < 0xD6 (ASCII/Latin/European: decode only, 0 BiDi)
-; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B)
+; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B;
+;   Persian PEH/TCHEH/JEH/KEHEH/GAF/FARSI YEH -> Presentation Forms-A)
+; - ZWNJ (U+200C) breaks joining and is removed; Persian digits stay LTR
 ; - 4 Lam+Alef ligatures (U+0644 + U+0622/0623/0625/0627 -> U+FEF5..U+FEFC)
 ; - Visual reversal of contiguous RTL runs (Arabic/Hebrew + sandwiched neutrals)
 ; ============================================================================
@@ -2799,6 +3060,15 @@ ttf_shape_bidi:
     test ebp, ebp
     jle .done
 
+    ; Pass 1b: emoji clusters become one private code point each
+    mov rdi, r14
+    mov esi, ebp
+    mov edx, r15d
+    call _ttf_emoji_pass
+    mov ebp, eax
+    test ebp, ebp
+    jle .done
+
     ; Pass 2: Arabic contextual joining + Lam+Alef ligatures (in-place)
     xor r12d, r12d              ; read_i = 0
     xor r13d, r13d              ; write_i = 0
@@ -2809,6 +3079,14 @@ ttf_shape_bidi:
     jge .ar_done
     mov eax, [r14 + r12 * 4]    ; cp
 
+    ; ZWNJ (U+200C): ends joining and is not drawn
+    cmp eax, 0x200C
+    jne .ar_chk_trans
+    xor ebx, ebx
+    inc r12d
+    jmp .ar_loop
+
+.ar_chk_trans:
     ; Transparent diacritics (U+064B..U+065F, U+0670) preserve prev_joins_left
     cmp eax, 0x064B
     jb .ar_chk_lam
@@ -2855,15 +3133,30 @@ ttf_shape_bidi:
 
 .ar_chk_range:
     cmp eax, 0x0621
-    jb .ar_passthrough
+    jb .ar_chk_persian
     cmp eax, 0x064A
-    ja .ar_passthrough
+    ja .ar_chk_persian
 
     ; Lookup Presentation Forms-B entry for (cp - 0x0621)
     mov ecx, eax
     sub ecx, 0x0621
     lea r8, [rel ttf_arabic_forms]
     lea r8, [r8 + rcx * 8]
+    jmp .ar_have_entry
+
+.ar_chk_persian:
+    ; Persian letters: PEH, TCHEH, JEH, KEHEH, GAF, FARSI YEH
+    mov edi, eax
+    call _ttf_persian_index
+    test eax, eax
+    jns .ar_persian_hit
+    mov eax, edi
+    jmp .ar_passthrough
+.ar_persian_hit:
+    lea r8, [rel ttf_persian_forms]
+    lea r8, [r8 + rax * 8]
+
+.ar_have_entry:
     movzx r9d, word [r8]        ; isolated
     test r9d, r9d
     jz .ar_passthrough          ; unused slot 0x063B..0x063F
@@ -2942,6 +3235,9 @@ ttf_shape_bidi:
 .ar_done:
     mov ebp, r13d               ; updated codepoint count
 
+    cmp byte [rel g_ttf_base_rtl], 0
+    jne .base_rtl
+
     ; Pass 3: Visual reversal of contiguous RTL runs
     xor r12d, r12d              ; i = 0
 .bidi_loop:
@@ -2997,12 +3293,133 @@ ttf_shape_bidi:
     call _ttf_mirror_bracket
     mov [r14 + rcx * 4], eax
 .rev_done:
+    ; Numbers stay left-to-right: reverse each run of U+06F0..U+06F9 back
+    mov ecx, r12d
+.dg_scan:
+    cmp ecx, r13d
+    jg .dg_done
+    mov eax, [r14 + rcx * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_next
+    mov edx, ecx                ; start of the digit run
+.dg_ext:
+    lea r9d, [rcx + 1]
+    cmp r9d, r13d
+    jg .dg_rev
+    mov eax, [r14 + r9 * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_rev
+    mov ecx, r9d
+    jmp .dg_ext
+.dg_rev:
+    mov r8d, ecx                ; end
+    mov r10d, edx               ; start
+.dg_swap:
+    cmp r10d, r8d
+    jge .dg_next
+    mov eax, [r14 + r10 * 4]
+    mov r11d, [r14 + r8 * 4]
+    mov [r14 + r10 * 4], r11d
+    mov [r14 + r8 * 4], eax
+    inc r10d
+    dec r8d
+    jmp .dg_swap
+.dg_next:
+    inc ecx
+    jmp .dg_scan
+.dg_done:
     lea r12d, [r13d + 1]
     jmp .bidi_loop
 
 .bidi_next:
     inc r12d
     jmp .bidi_loop
+
+    ; Pass 3 for an RTL base direction (UAX #9, paragraph level 1).
+    ; Step 1, in logical order: reverse each LTR run (letters, numbers) in place.
+    ;   A run starts at a letter (class L) or a number (class D). Next chars join it when
+    ;   they touch it, or when only neutrals lie between and the run so far ends in L
+    ;   (rules W7, N1). A number that follows only numbers joins over one "," "." ":" "/"
+    ;   (rule W4). An RTL char ends the run. Neutrals next to RTL text keep the base direction.
+    ; Step 2: reverse the whole text. Chars of a run are reversed twice, so they keep
+    ;   their reading order and only the run moves.
+.base_rtl:
+    test ebp, ebp
+    jle .done
+    xor r12d, r12d              ; i = 0
+.br_scan:
+    cmp r12d, ebp
+    jge .br_flip
+    mov edi, [r14 + r12 * 4]
+    call _ttf_bidi_class
+    cmp eax, 1
+    je .br_start_l
+    cmp eax, 2
+    je .br_start_d
+    inc r12d
+    jmp .br_scan
+.br_start_l:
+    mov r9d, 1                  ; state: run so far ends in L
+    jmp .br_run
+.br_start_d:
+    xor r9d, r9d                ; state: run so far is only numbers
+.br_run:
+    mov r13d, r12d              ; run_end = run_start
+    lea ebx, [r12d + 1]         ; j
+.br_ext:
+    cmp ebx, ebp
+    jge .br_rev
+    mov edi, [r14 + rbx * 4]
+    call _ttf_bidi_class
+    test eax, eax
+    jz .br_gap                  ; neutral: look further
+    cmp eax, 3
+    je .br_rev                  ; RTL char ends the run
+    lea ecx, [r13d + 1]
+    cmp ebx, ecx
+    je .br_merge                ; touches the run
+    test r9d, r9d
+    jnz .br_merge               ; L, neutrals, then L or number
+    cmp eax, 2
+    jne .br_rev
+    lea ecx, [r13d + 2]
+    cmp ebx, ecx
+    jne .br_rev
+    mov edi, [r14 + r13 * 4 + 4]    ; the one neutral between two numbers
+    cmp edi, ','
+    je .br_merge
+    cmp edi, '.'
+    je .br_merge
+    cmp edi, ':'
+    je .br_merge
+    cmp edi, '/'
+    jne .br_rev
+.br_merge:
+    cmp eax, 1
+    jne .br_m2
+    mov r9d, 1                  ; an L char makes the run end in L
+.br_m2:
+    mov r13d, ebx
+    inc ebx
+    jmp .br_ext
+.br_gap:
+    inc ebx
+    jmp .br_ext
+.br_rev:
+    mov rsi, r14
+    mov ecx, r12d
+    mov edx, r13d
+    call _ttf_rev_range
+    lea r12d, [r13d + 1]
+    jmp .br_scan
+.br_flip:
+    mov rsi, r14
+    xor ecx, ecx
+    lea edx, [rbp - 1]
+    call _ttf_rev_range
+    jmp .done
 
 .done:
     mov eax, ebp
@@ -3160,6 +3577,7 @@ ttf_draw_char:
     mov [rsp + 8], esi
     mov [rsp + 12], edx
     mov [rsp + 16], r9d
+    mov [rsp + 56], ecx         ; codepoint
 
     mov edi, r8d
     call _ttf_clamp_px
@@ -3249,6 +3667,9 @@ ttf_draw_char:
     add ecx, r14d
     cmp ecx, edx
     jle .done
+
+    cmp dword [rsp + 56], EMOJI_BASE
+    jae .emoji_blit             ; colour emoji: BGRA bitmap
 
     ; Preload SSE2 8-bit alpha-blend constants
     mov eax, [rsp + 52]         ; fg_opaque
@@ -3359,6 +3780,95 @@ ttf_draw_char:
     pop rbp
     ret
 
+.emoji_blit:
+    lea r15, [rbx + TSLOT_BITMAP]       ; src row (BGRA)
+    xor ecx, ecx                        ; by
+.e_by:
+    cmp ecx, r14d
+    jge .done
+    mov edx, [rsp + 40]
+    add edx, ecx                        ; py
+    cmp edx, [rsp + 24]
+    jl .e_byn
+    cmp edx, [rsp + 32]
+    jge .done
+    mov r12, [rsp + 0]
+    movsxd r9, dword [r12 + FB_STRIDE]
+    movsxd rax, edx
+    imul rax, r9
+    add rax, [r12 + FB_PIXELS]          ; dst row
+    xor esi, esi                        ; bx
+.e_bx:
+    cmp esi, r13d
+    jge .e_byn
+    mov edx, [rsp + 36]
+    add edx, esi                        ; px
+    cmp edx, [rsp + 20]
+    jl .e_bxn
+    cmp edx, [rsp + 28]
+    jge .e_byn
+    mov edi, [r15 + rsi * 4]
+    mov r10d, edi
+    shr r10d, 24                        ; alpha
+    jz .e_bxn
+    mov r11d, [rsp + 48]                ; text opacity
+    cmp r11d, 255
+    je .e_a
+    imul r10d, r11d
+    add r10d, 128
+    shr r10d, 8
+    jz .e_bxn
+.e_a:
+    cmp r10d, 255
+    jne .e_mix
+    mov [rax + rdx * 4], edi
+    jmp .e_bxn
+.e_mix:
+    mov r8d, 255
+    sub r8d, r10d                       ; 255 - a
+    movzx r9d, dil
+    imul r9d, r10d
+    movzx r12d, byte [rax + rdx * 4]
+    imul r12d, r8d
+    add r9d, r12d
+    add r9d, 127
+    imul r9d, r9d, 32897
+    shr r9d, 23                         ; ~ /255
+    mov ebx, r9d                        ; blue
+    mov r9d, edi
+    shr r9d, 8
+    movzx r9d, r9b
+    imul r9d, r10d
+    movzx r12d, byte [rax + rdx * 4 + 1]
+    imul r12d, r8d
+    add r9d, r12d
+    add r9d, 127
+    imul r9d, r9d, 32897
+    shr r9d, 23
+    shl r9d, 8
+    or ebx, r9d                         ; green
+    mov r9d, edi
+    shr r9d, 16
+    movzx r9d, r9b
+    imul r9d, r10d
+    movzx r12d, byte [rax + rdx * 4 + 2]
+    imul r12d, r8d
+    add r9d, r12d
+    add r9d, 127
+    imul r9d, r9d, 32897
+    shr r9d, 23
+    shl r9d, 16
+    or ebx, r9d                         ; red
+    or ebx, 0xFF000000
+    mov [rax + rdx * 4], ebx
+.e_bxn:
+    inc esi
+    jmp .e_bx
+.e_byn:
+    lea r15, [r15 + r13 * 4]
+    inc ecx
+    jmp .e_by
+
 .ret_zero:
     xor eax, eax
     ret
@@ -3464,3 +3974,834 @@ ttf_draw_text:
 .ret_zero:
     xor eax, eax
     ret
+
+; ============================================================================
+; Colour emoji (Noto Color Emoji, CBDT/CBLC PNG strikes + GSUB ligatures)
+;
+; ttf_shape_bidi turns each emoji cluster into one private code point
+; EMOJI_BASE + glyph_id. _ttf_get_glyph_slot fills such a slot with a BGRA
+; bitmap (box-filtered from the PNG strike) and ttf_draw_char blends it.
+; The font loads on the first emoji only.
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; Internal: _ttf_emoji_init() -> eax=1 ready, 0 unavailable (result is cached)
+; ----------------------------------------------------------------------------
+_ttf_emoji_init:
+    movzx eax, byte [rel g_emoji_state]
+    cmp eax, 1
+    je .ready
+    cmp eax, 2
+    je .failed
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov byte [rel g_emoji_state], 2     ; assume failure until proven
+    mov byte [rel g_ttf_relaxed], 1
+    lea rdi, [rel ttf_emoji_path]
+    lea rsi, [rel g_emoji_font]
+    call _ttf_load_file_into
+    mov byte [rel g_ttf_relaxed], 0
+    test eax, eax
+    jz .out_fail
+    lea rax, [rel g_emoji_font]
+    mov rbx, [rax + TF_DATA]
+    mov r12, [rax + TF_SIZE_BYTES]
+    movzx r13d, word [rbx + 4]
+    rol r13w, 8                         ; numTables
+    xor ecx, ecx
+.dir:
+    cmp ecx, r13d
+    jae .dir_done
+    mov eax, ecx
+    shl eax, 4
+    lea r8, [rbx + rax + 12]
+    mov r9d, [r8]
+    mov r10d, [r8 + 8]
+    bswap r10d
+    mov r11d, [r8 + 12]
+    bswap r11d
+    lea rax, [r10 + r11]
+    cmp rax, r12
+    ja .dir_next
+    lea rdx, [rbx + r10]
+    cmp r9d, 'CBLC'
+    jne .not_cblc
+    mov [rel g_emoji_cblc], rdx
+    mov [rel g_emoji_cblc_len], r11
+    jmp .dir_next
+.not_cblc:
+    cmp r9d, 'CBDT'
+    jne .not_cbdt
+    mov [rel g_emoji_cbdt], rdx
+    mov [rel g_emoji_cbdt_len], r11
+    jmp .dir_next
+.not_cbdt:
+    cmp r9d, 'GSUB'
+    jne .dir_next
+    mov [rel g_emoji_gsub], rdx
+.dir_next:
+    inc ecx
+    jmp .dir
+.dir_done:
+    cmp qword [rel g_emoji_cblc], 0
+    je .out_fail
+    cmp qword [rel g_emoji_cbdt], 0
+    je .out_fail
+    mov rsi, [rel g_emoji_gsub]
+    test rsi, rsi
+    jz .out_fail
+    ; GSUB: lookup list offset at +8; collect the subtables of every type 4 lookup
+    movzx eax, word [rsi + 8]
+    rol ax, 8
+    lea r8, [rsi + rax]                 ; LookupList
+    movzx r9d, word [r8]
+    rol r9w, 8                          ; lookup count
+    xor ecx, ecx
+    xor r13d, r13d                      ; stored subtables
+.lk:
+    cmp ecx, r9d
+    jae .lk_done
+    movzx eax, word [r8 + 2 + rcx * 2]
+    rol ax, 8
+    lea r10, [r8 + rax]                 ; Lookup
+    movzx eax, word [r10]
+    rol ax, 8
+    cmp eax, 4
+    jne .lk_next
+    movzx r11d, word [r10 + 4]
+    rol r11w, 8                         ; subtable count
+    xor edx, edx
+.sub:
+    cmp edx, r11d
+    jae .lk_next
+    cmp r13d, 4
+    jae .lk_done
+    movzx eax, word [r10 + 6 + rdx * 2]
+    rol ax, 8
+    lea rdi, [r10 + rax]
+    cmp word [rdi], 0x0100              ; LigatureSubstFormat1
+    jne .sub_next
+    lea rax, [rel g_emoji_lig]
+    mov [rax + r13 * 8], rdi
+    inc r13d
+.sub_next:
+    inc edx
+    jmp .sub
+.lk_next:
+    inc ecx
+    jmp .lk
+.lk_done:
+    test r13d, r13d
+    jz .out_fail
+    mov [rel g_emoji_nlig], r13d
+    mov byte [rel g_emoji_state], 1
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.ready:
+    mov eax, 1
+    ret
+.out_fail:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.failed:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: _ttf_emoji_cov(rdi=Coverage table, edx=glyph) -> eax=index or -1
+; Leaf. Clobbers rcx, rdx, rsi, r8, r9.
+; ----------------------------------------------------------------------------
+_ttf_emoji_cov:
+    movzx eax, word [rdi]
+    rol ax, 8
+    movzx ecx, word [rdi + 2]
+    rol cx, 8                           ; count
+    xor esi, esi                        ; lo
+    lea r8d, [rcx - 1]                  ; hi
+    cmp eax, 1
+    je .fmt1
+    cmp eax, 2
+    jne .none
+.fmt2:
+    cmp esi, r8d
+    jg .none
+    lea r9d, [rsi + r8]
+    shr r9d, 1                          ; mid
+    lea rax, [r9 + r9 * 2]
+    lea rax, [rdi + 4 + rax * 2]        ; record = base + 4 + mid * 6
+    movzx r10d, word [rax]
+    rol r10w, 8                         ; start
+    cmp edx, r10d
+    jb .f2_lo
+    movzx ecx, word [rax + 2]
+    rol cx, 8                           ; end
+    cmp edx, ecx
+    ja .f2_hi
+    movzx ecx, word [rax + 4]
+    rol cx, 8                           ; startCoverageIndex
+    mov eax, edx
+    sub eax, r10d
+    add eax, ecx
+    ret
+.f2_lo:
+    lea r8d, [r9 - 1]
+    jmp .fmt2
+.f2_hi:
+    lea esi, [r9 + 1]
+    jmp .fmt2
+.fmt1:
+    cmp esi, r8d
+    jg .none
+    lea r9d, [rsi + r8]
+    shr r9d, 1
+    movzx ecx, word [rdi + 4 + r9 * 2]
+    rol cx, 8
+    cmp edx, ecx
+    je .f1_hit
+    jb .f1_lo
+    lea esi, [r9 + 1]
+    jmp .fmt1
+.f1_lo:
+    lea r8d, [r9 - 1]
+    jmp .fmt1
+.f1_hit:
+    mov eax, r9d
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: _ttf_emoji_pass(rdi=cps, esi=n, edx=max) -> eax=new n
+; Replaces emoji clusters by EMOJI_BASE + glyph id (in place, never longer).
+; Drops stray U+FE0E / U+FE0F. Does nothing (and loads nothing) when the text
+; has no emoji candidate.
+; ----------------------------------------------------------------------------
+_ttf_emoji_pass:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 192                        ; gl[32] dwords @0, end[32] bytes @128, w @160
+    mov rbx, rdi
+    mov r12d, esi
+
+    ; quick scan: any candidate at all?
+    xor ecx, ecx
+.pre:
+    cmp ecx, r12d
+    jae .nothing
+    mov eax, [rbx + rcx * 4]
+    cmp eax, 0xFE0E
+    je .go
+    cmp eax, 0xFE0F
+    je .go
+    cmp eax, 0x1F000
+    jb .pre_bmp
+    cmp eax, 0x1FFFF
+    jbe .go
+    jmp .pre_next
+.pre_bmp:
+    sub eax, 0x231A
+    cmp eax, (0x2B55 - 0x231A)
+    jbe .go
+.pre_next:
+    inc ecx
+    jmp .pre
+.nothing:
+    mov eax, r12d
+    jmp .ret
+
+.go:
+    xor r13d, r13d                      ; read index
+    mov dword [rsp + 160], 0            ; write index
+.main:
+    cmp r13d, r12d
+    jae .finish
+    mov eax, [rbx + r13 * 4]
+    cmp eax, 0xFE0E
+    je .drop
+    cmp eax, 0xFE0F
+    je .drop
+    cmp eax, 0x200D                     ; a joiner that did not form a sequence
+    je .drop
+    xor esi, esi                        ; next code point (0 = none)
+    lea edx, [r13 + 1]
+    cmp edx, r12d
+    jae .have_next
+    mov esi, [rbx + rdx * 4]
+.have_next:
+    cmp eax, 0x1F000
+    jb .bmp
+    cmp eax, 0x1FFFF
+    ja .copy
+    cmp esi, 0xFE0E                     ; text presentation requested
+    je .copy
+    jmp .try
+.bmp:
+    cmp esi, 0xFE0F                     ; VS16 makes any emoji colour (and keycaps)
+    je .try
+    cmp esi, 0x200D                     ; symbol + joiner: a sequence without VS16
+    je .try
+    lea edx, [rsi - 0x1F3FB]
+    cmp edx, 4                          ; symbol + skin tone modifier
+    jbe .try
+    lea edx, [rax - 0x231A]
+    cmp edx, (0x2B55 - 0x231A)
+    ja .copy
+    lea r8, [rel ttf_emoji_bmp_ranges]
+.rng:
+    movzx ecx, word [r8]
+    test ecx, ecx
+    jz .copy
+    cmp eax, ecx
+    jb .rng_next
+    movzx edx, word [r8 + 2]
+    cmp eax, edx
+    jbe .try
+.rng_next:
+    add r8, 4
+    jmp .rng
+
+.try:
+    call _ttf_emoji_init
+    test eax, eax
+    jz .copy
+    ; collect the glyph ids of the cluster (VS16 skipped)
+    xor r15d, r15d                      ; glyph count
+    mov r14d, r13d                      ; j
+.gl:
+    cmp r14d, r12d
+    jae .gdone
+    cmp r15d, 31
+    jae .gdone
+    mov esi, [rbx + r14 * 4]
+    cmp esi, 0xFE0F
+    jne .gnot
+    test r15d, r15d
+    jz .gskip
+    lea eax, [r14 + 1]
+    sub eax, r13d
+    mov [rsp + 128 + r15 - 1], al       ; VS16 belongs to the glyph before it
+.gskip:
+    inc r14d
+    jmp .gl
+.gnot:
+    lea rdi, [rel g_emoji_font]
+    call _ttf_find_glyph_in_font
+    test eax, eax
+    jz .gdone
+    mov [rsp + r15 * 4], eax
+    lea ecx, [r14 + 1]
+    sub ecx, r13d
+    mov [rsp + 128 + r15], cl
+    inc r15d
+    inc r14d
+    jmp .gl
+.gdone:
+    test r15d, r15d
+    jz .copy
+    ; ligature lookup (first match wins, as in the font's own order)
+    xor r14d, r14d                      ; subtable index
+.lt:
+    cmp r14d, [rel g_emoji_nlig]
+    jae .nolig
+    lea rax, [rel g_emoji_lig]
+    mov rsi, [rax + r14 * 8]            ; LigatureSubst
+    movzx eax, word [rsi + 2]
+    rol ax, 8
+    lea rdi, [rsi + rax]                ; Coverage
+    mov edx, [rsp]
+    push rsi
+    sub rsp, 8
+    call _ttf_emoji_cov
+    add rsp, 8
+    pop rsi
+    test eax, eax
+    js .lnext
+    movzx ecx, word [rsi + 6 + rax * 2]
+    rol cx, 8
+    lea r8, [rsi + rcx]                 ; LigatureSet
+    movzx ecx, word [r8]
+    rol cx, 8                           ; ligature count
+    xor r9d, r9d
+.lk:
+    cmp r9d, ecx
+    jae .lnext
+    movzx eax, word [r8 + 2 + r9 * 2]
+    rol ax, 8
+    lea r10, [r8 + rax]                 ; Ligature
+    movzx edx, word [r10 + 2]
+    rol dx, 8                           ; component count, first glyph included
+    cmp edx, r15d
+    ja .lk_next
+    mov r11d, 1
+.lc:
+    cmp r11d, edx
+    jae .lmatch
+    movzx eax, word [r10 + 2 + r11 * 2]
+    rol ax, 8
+    cmp eax, [rsp + r11 * 4]
+    jne .lk_next
+    inc r11d
+    jmp .lc
+.lk_next:
+    inc r9d
+    jmp .lk
+.lmatch:
+    movzx eax, word [r10]
+    rol ax, 8                           ; ligature glyph
+    movzx ecx, byte [rsp + 128 + rdx - 1]
+    jmp .emit
+.lnext:
+    inc r14d
+    jmp .lt
+.nolig:
+    cmp dword [rbx + r13 * 4], 0x80
+    jb .copy                            ; digit, # or * without a keycap
+    mov eax, [rsp]
+    movzx ecx, byte [rsp + 128]
+.emit:
+    add eax, EMOJI_BASE
+    mov edx, [rsp + 160]
+    mov [rbx + rdx * 4], eax
+    inc edx
+    mov [rsp + 160], edx
+    add r13d, ecx
+    jmp .main
+
+.copy:
+    mov eax, [rbx + r13 * 4]
+    mov edx, [rsp + 160]
+    mov [rbx + rdx * 4], eax
+    inc edx
+    mov [rsp + 160], edx
+.drop:
+    inc r13d
+    jmp .main
+.finish:
+    mov eax, [rsp + 160]
+.ret:
+    add rsp, 192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: _ttf_emoji_fill_slot(rdi=slot, esi=glyph id, edx=px)
+; Fills ADV/XOFF/YOFF/W/H/ASCENT and a BGRA bitmap. On any failure the slot
+; stays empty (W=H=0) with an advance of px, so the text still takes room.
+; ----------------------------------------------------------------------------
+_ttf_emoji_fill_slot:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 120
+    ; [0] slot  [8] px  [16] gid  [24] pixels  [32] w  [36] h  [40] alloc
+    ; [48] bearingX  [52] bearingY  [56] advance  [60] ppem  [64] tw  [68] th
+    ; [72] px_eff  [76] dy  [80] dx  [84] sy0  [88] sy1  [92] sx0  [96] sx1
+    mov [rsp + 0], rdi
+    mov [rsp + 8], rdx
+    mov [rsp + 16], rsi
+    mov qword [rsp + 24], 0
+    mov rbx, rdi
+    mov [rbx + TSLOT_ADV], edx
+    mov dword [rbx + TSLOT_XOFF], 0
+    mov dword [rbx + TSLOT_YOFF], 0
+    mov dword [rbx + TSLOT_W], 0
+    mov dword [rbx + TSLOT_H], 0
+    mov dword [rbx + TSLOT_ASCENT], 0
+    lea rax, [rel g_ttf_fonts]
+    mov ecx, [rax + TF_UNITS_PER_EM]
+    test ecx, ecx
+    jz .no_asc
+    mov eax, [rax + TF_ASCENT]
+    imul eax, edx
+    cdq
+    idiv ecx
+    mov [rbx + TSLOT_ASCENT], eax
+.no_asc:
+    call _ttf_emoji_init
+    test eax, eax
+    jz .out
+
+    ; --- locate the glyph in strike 0 ---------------------------------------
+    mov rsi, [rel g_emoji_cblc]
+    mov r8, [rel g_emoji_cblc_len]
+    cmp r8, 64
+    jb .out
+    mov eax, [rsi + 4]
+    bswap eax
+    test eax, eax
+    jz .out                             ; numSizes
+    movzx eax, byte [rsi + 8 + 45]      ; ppemY of strike 0
+    test eax, eax
+    jz .out
+    mov [rsp + 60], eax
+    mov eax, [rsi + 8]
+    bswap eax                           ; indexSubTableArrayOffset
+    mov ecx, [rsi + 16]
+    bswap ecx                           ; numberOfIndexSubTables
+    cmp ecx, 64
+    ja .out
+    lea rdx, [rax + rcx * 8]
+    cmp rdx, r8
+    ja .out
+    lea r9, [rsi + rax]
+    mov edx, [rsp + 16]                 ; gid
+    xor r10d, r10d
+.st:
+    cmp r10d, ecx
+    jae .out
+    movzx eax, word [r9 + r10 * 8]
+    rol ax, 8                           ; firstGlyph
+    movzx r11d, word [r9 + r10 * 8 + 2]
+    rol r11w, 8                         ; lastGlyph
+    cmp edx, eax
+    jb .st_next
+    cmp edx, r11d
+    ja .st_next
+    mov r11d, [r9 + r10 * 8 + 4]
+    bswap r11d
+    lea rdi, [r9 + r11]                 ; index subtable
+    jmp .found
+.st_next:
+    inc r10d
+    jmp .st
+.found:
+    ; index subtable bounds: header 8 + offsets
+    mov r11, rdi
+    sub r11, rsi
+    movzx r12d, word [rdi + 2]
+    cmp word [rdi], 0x0100              ; indexFormat 1: u32 offsets
+    jne .out
+    cmp r12w, 0x1100                    ; imageFormat 17: small metrics + PNG
+    jne .out
+    mov r12d, [rdi + 4]
+    bswap r12d                          ; imageDataOffset
+    sub edx, eax                        ; index in the offset array
+    lea rax, [r11 + 16 + rdx * 4]
+    cmp rax, r8
+    ja .out
+    mov eax, [rdi + 8 + rdx * 4]
+    bswap eax                           ; offset of this glyph
+    mov ecx, [rdi + 12 + rdx * 4]
+    bswap ecx                           ; offset of the next glyph
+    sub ecx, eax
+    jbe .out
+    cmp ecx, 9 + 8
+    jb .out
+    lea r13, [r12 + rax]                ; offset in CBDT
+    lea rdx, [r13 + rcx]
+    cmp rdx, [rel g_emoji_cbdt_len]
+    ja .out
+    mov rsi, [rel g_emoji_cbdt]
+    add rsi, r13
+    movsx eax, byte [rsi + 2]
+    mov [rsp + 48], eax
+    movsx eax, byte [rsi + 3]
+    mov [rsp + 52], eax
+    movzx eax, byte [rsi + 4]
+    mov [rsp + 56], eax
+    mov esi, [rsi + 5]
+    bswap esi                           ; PNG length
+    lea eax, [rsi + 9]
+    cmp eax, ecx
+    ja .out
+    mov rdi, [rel g_emoji_cbdt]
+    lea rdi, [rdi + r13 + 9]
+    lea rdx, [rsp + 24]
+    lea rcx, [rsp + 32]
+    lea r8, [rsp + 36]
+    lea r9, [rsp + 40]
+    mov rax, [rel g_ttf_png_decode]     ; set by main; 0 = no PNG decoder linked
+    test rax, rax
+    jz .free
+    call rax
+    test rax, rax
+    jnz .free
+    cmp qword [rsp + 24], 0
+    je .out
+
+    ; --- target size: shrink px until the bitmap fits the slot --------------
+    mov r12d, [rsp + 8]                 ; px_eff
+.fit:
+    mov ecx, [rsp + 60]                 ; ppem
+    mov eax, [rsp + 32]
+    imul eax, r12d
+    mov edx, ecx
+    shr edx, 1
+    add eax, edx
+    xor edx, edx
+    div ecx
+    mov r13d, eax                       ; tw
+    mov eax, [rsp + 36]
+    imul eax, r12d
+    mov edx, ecx
+    shr edx, 1
+    add eax, edx
+    xor edx, edx
+    div ecx
+    mov r14d, eax                       ; th
+    test r13d, r13d
+    jz .fit_shrink
+    test r14d, r14d
+    jz .fit_shrink
+    mov eax, r13d
+    imul eax, r14d
+    shl eax, 2
+    cmp eax, TTF_SLOT_MAX_PIX
+    jbe .fit_ok
+.fit_shrink:
+    dec r12d
+    cmp r12d, 4
+    jae .fit
+    jmp .free
+.fit_ok:
+    mov [rsp + 64], r13d
+    mov [rsp + 68], r14d
+    mov [rsp + 72], r12d
+
+    ; --- box filter ---------------------------------------------------------
+    mov dword [rsp + 76], 0
+.dy:
+    mov eax, [rsp + 76]
+    cmp eax, [rsp + 68]
+    jae .scaled
+    mov ecx, [rsp + 36]                 ; sh
+    mov r8d, [rsp + 68]                 ; th
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    mov [rsp + 84], eax                 ; sy0
+    mov eax, [rsp + 76]
+    inc eax
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    mov ecx, [rsp + 84]
+    inc ecx
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, [rsp + 36]
+    jbe .sy1_ok
+    mov eax, [rsp + 36]
+.sy1_ok:
+    mov [rsp + 88], eax                 ; sy1
+    mov dword [rsp + 80], 0
+.dx:
+    mov eax, [rsp + 80]
+    cmp eax, [rsp + 64]
+    jae .dy_next
+    mov ecx, [rsp + 32]                 ; sw
+    mov r8d, [rsp + 64]                 ; tw
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    mov [rsp + 92], eax                 ; sx0
+    mov eax, [rsp + 80]
+    inc eax
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    mov ecx, [rsp + 92]
+    inc ecx
+    cmp eax, ecx
+    cmovb eax, ecx
+    cmp eax, [rsp + 32]
+    jbe .sx1_ok
+    mov eax, [rsp + 32]
+.sx1_ok:
+    mov [rsp + 96], eax                 ; sx1
+    ; accumulate: r8=sumA r9=sumB*A r10=sumG*A r11=sumR*A
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    mov r14d, [rsp + 84]                ; y
+.ay:
+    cmp r14d, [rsp + 88]
+    jae .acc_done
+    mov eax, r14d
+    imul eax, [rsp + 32]
+    mov rsi, [rsp + 24]
+    lea rsi, [rsi + rax * 4]            ; row start
+    mov r15d, [rsp + 92]                ; x
+.ax:
+    cmp r15d, [rsp + 96]
+    jae .ay_next
+    mov edi, [rsi + r15 * 4]
+    mov ecx, edi
+    shr ecx, 24                         ; a
+    add r8d, ecx
+    movzx eax, dil
+    imul eax, ecx
+    add r9d, eax
+    movzx eax, di
+    shr eax, 8
+    imul eax, ecx
+    add r10d, eax
+    mov eax, edi
+    shr eax, 16
+    and eax, 255
+    imul eax, ecx
+    add r11d, eax
+    inc r15d
+    jmp .ax
+.ay_next:
+    inc r14d
+    jmp .ay
+.acc_done:
+    ; n = (sx1-sx0) * (sy1-sy0)
+    mov ecx, [rsp + 96]
+    sub ecx, [rsp + 92]
+    mov eax, [rsp + 88]
+    sub eax, [rsp + 84]
+    imul ecx, eax                       ; n
+    xor edi, edi                        ; output pixel
+    test r8d, r8d
+    jz .store
+    mov eax, r8d
+    xor edx, edx
+    div ecx
+    shl eax, 24
+    mov edi, eax                        ; A
+    mov eax, r9d
+    xor edx, edx
+    div r8d
+    or edi, eax                         ; B
+    mov eax, r10d
+    xor edx, edx
+    div r8d
+    shl eax, 8
+    or edi, eax                         ; G
+    mov eax, r11d
+    xor edx, edx
+    div r8d
+    shl eax, 16
+    or edi, eax                         ; R
+.store:
+    mov eax, [rsp + 76]
+    imul eax, [rsp + 64]
+    add eax, [rsp + 80]
+    mov rbx, [rsp + 0]
+    mov [rbx + TSLOT_BITMAP + rax * 4], edi
+    inc dword [rsp + 80]
+    jmp .dx
+.dy_next:
+    inc dword [rsp + 76]
+    jmp .dy
+
+.scaled:
+    mov rbx, [rsp + 0]
+    mov r12d, [rsp + 72]                ; px_eff
+    mov ecx, [rsp + 60]                 ; ppem
+    mov eax, [rsp + 64]
+    mov [rbx + TSLOT_W], eax
+    mov eax, [rsp + 68]
+    mov [rbx + TSLOT_H], eax
+    mov eax, [rsp + 56]
+    imul eax, r12d
+    mov edx, ecx
+    shr edx, 1
+    add eax, edx
+    xor edx, edx
+    div ecx
+    mov [rbx + TSLOT_ADV], eax
+    mov eax, [rsp + 48]
+    imul eax, r12d
+    cdq
+    idiv ecx
+    mov [rbx + TSLOT_XOFF], eax
+    mov eax, [rsp + 52]
+    imul eax, r12d
+    cdq
+    idiv ecx
+    neg eax
+    mov [rbx + TSLOT_YOFF], eax
+.free:
+    mov rdi, [rsp + 24]
+    mov rsi, [rsp + 40]
+    call mem_free_pages
+.out:
+    add rsp, 120
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+
+section .rodata
+ttf_emoji_path: db "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 0
+; Emoji_Presentation=Yes below U+1F000 (Unicode emoji-data.txt); every emoji
+; from U+1F000 up is drawn in colour unless U+FE0E follows.
+ttf_emoji_bmp_ranges:
+    dw 0x231A, 0x231B
+    dw 0x23E9, 0x23EC
+    dw 0x23F0, 0x23F0
+    dw 0x23F3, 0x23F3
+    dw 0x25FD, 0x25FE
+    dw 0x2614, 0x2615
+    dw 0x2648, 0x2653
+    dw 0x267F, 0x267F
+    dw 0x2693, 0x2693
+    dw 0x26A1, 0x26A1
+    dw 0x26AA, 0x26AB
+    dw 0x26BD, 0x26BE
+    dw 0x26C4, 0x26C5
+    dw 0x26CE, 0x26CE
+    dw 0x26D4, 0x26D4
+    dw 0x26EA, 0x26EA
+    dw 0x26F2, 0x26F3
+    dw 0x26F5, 0x26F5
+    dw 0x26FA, 0x26FA
+    dw 0x26FD, 0x26FD
+    dw 0x2705, 0x2705
+    dw 0x270A, 0x270B
+    dw 0x2728, 0x2728
+    dw 0x274C, 0x274C
+    dw 0x274E, 0x274E
+    dw 0x2753, 0x2755
+    dw 0x2757, 0x2757
+    dw 0x2795, 0x2797
+    dw 0x27B0, 0x27B0
+    dw 0x27BF, 0x27BF
+    dw 0x2B1B, 0x2B1C
+    dw 0x2B50, 0x2B50
+    dw 0x2B55, 0x2B55
+    dw 0, 0
+
+section .bss
+g_ttf_relaxed:      resb 1              ; 1 while loading a font without glyf/loca
+g_emoji_state:      resb 1              ; 0 not tried, 1 ready, 2 unavailable
+                    alignb 8
+g_emoji_font:       resb TF_STRUCT_SIZE
+g_emoji_cblc:       resq 1
+g_emoji_cblc_len:   resq 1
+g_emoji_cbdt:       resq 1
+g_emoji_cbdt_len:   resq 1
+g_emoji_gsub:       resq 1
+g_emoji_lig:        resq 4              ; LigatureSubst subtables, font order
+g_emoji_nlig:       resd 1
+                    alignb 8
+g_ttf_png_decode:   resq 1              ; png_decode, set by main
