@@ -18,6 +18,7 @@ extern mse_find_by_node, mse_get_video_frame
 extern canvas_find_by_node, canvas_create, canvas_get_info
 extern dom_get_shadow_root, dom_get_shadow_host
 extern css_get_ext
+extern form_file_label
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
 %define LFLAG_FIXED         0x40
@@ -91,6 +92,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
 section .bss
 align 8
+g_lay_btn_hit:     resd 1          ; hit kind of the button box being laid out (file input = focus only)
 g_flt_left_w:       resd 1
 g_flt_left_end_y:   resd 1
 g_flt_right_w:      resd 1
@@ -191,6 +193,7 @@ str_radio:          db "radio"
 str_submit:         db "submit"
 str_button:         db "button"
 str_reset:          db "reset"
+str_file:           db "file"
 str_open:           db "open"
 str_v_caret:        db "v"
 str_value:          db "value"
@@ -9924,6 +9927,15 @@ lay_walk_node:
     test eax, eax
     jnz .restore_ctx
 
+    ; Check type == "file" -> button-like box "Choose File - <name>"
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_file]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .input_file_btn
+
     ; Check type == "checkbox" or "radio" -> draw compact 14x14 control instead of 440px text box
     mov rdi, [rsp + 72]
     mov esi, [rsp + 80]
@@ -9994,7 +10006,17 @@ lay_walk_node:
     jnz .input_submit_btn
     jmp .input_text_box
 
+.input_file_btn:
+    ; No native dialog: the file is chosen through MCP type / CDP; the box shows its name
+    mov dword [rel g_lay_btn_hit], HKIND_INPUT
+    mov rdi, r13
+    call form_file_label
+    mov [rsp + 72], rax
+    mov [rsp + 80], edx
+    jmp .isb_has_lbl
+
 .input_submit_btn:
+    mov dword [rel g_lay_btn_hit], HKIND_BUTTON
     ; Label from "value" attr (trim spaces; fallback "Submit" if empty)
     mov rdi, rbx
     mov esi, r12d
@@ -10160,7 +10182,7 @@ lay_walk_node:
 
     push r10
     push r11
-    mov edi, HKIND_BUTTON
+    mov edi, [rel g_lay_btn_hit]
     mov ecx, r10d
     mov r8d, r11d
     mov r9d, r12d

@@ -24,7 +24,7 @@ extern http_fetch, http_fetch_batch_same_origin, http_fetch_parallel, http_respo
 extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_headers
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
-extern browser_submit_form
+extern browser_submit_form, form_files_reset
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
@@ -2303,6 +2303,7 @@ browser_navigate_ex:
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
+    call form_files_reset       ; chosen upload files belong to the old page
 
     mov r14, r13
     cmp r14, URL_MAX_LEN - 1

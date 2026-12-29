@@ -6,13 +6,20 @@ Every request body is compared byte for byte with what Python builds from the
 same data.
 """
 
+import base64
+import email
+import email.policy
 import http.server
+import io
 import json
 import os
 import select
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+import urllib.request
 from urllib.parse import quote_plus
 
 
@@ -223,9 +230,212 @@ def test_form_unchecked_radio(binary):
     assert log[0][1] == "/p2" and log[0][3] == enc([("r", "other"), ("go2", "Go2")]), log
 
 
+# ---------------------------------------------------------------- stage 3 --
+def multipart_expected(ctype, parts):
+    """Body Python would build: parts = [(name, filename|None, mime|None, bytes)]."""
+    b = ctype.split("boundary=", 1)[1].encode()
+    out = b""
+    for name, fname, mime, data in parts:
+        out += b"--" + b + b"\r\n"
+        out += b'Content-Disposition: form-data; name="' + name.encode() + b'"'
+        if fname is not None:
+            out += b'; filename="' + fname.encode() + b'"'
+        out += b"\r\n"
+        if mime:
+            out += b"Content-Type: " + mime.encode() + b"\r\n"
+        out += b"\r\n" + data + b"\r\n"
+    return out + b"--" + b + b"--\r\n"
+
+
+def parse_multipart(ctype, body):
+    """Cross-check with the stdlib MIME parser: [(name, filename, bytes)]."""
+    msg = email.message_from_bytes(b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + body,
+                                   policy=email.policy.HTTP)
+    return [(p.get_param("name", header="content-disposition"), p.get_filename(),
+             p.get_payload(decode=True)) for p in msg.iter_parts()]
+
+
+FORM3 = """<!doctype html><html><body>
+<form method=post action=/up enctype="multipart/form-data">
+<input name=note> <textarea name=ta>t1
+t2</textarea>
+<input type=file name=doc> <input type=file name=img> <input type=file name=none>
+<input type=checkbox name=c checked>
+<input type=hidden name='we"ird&#10;name' value=v>
+<input type=submit name=go value=Go>
+</form></body></html>"""
+
+
+def test_form_multipart(binary):
+    tmp = tempfile.mkdtemp()
+    f1 = os.path.join(tmp, "up.txt")
+    data1 = b"line1\r\nline2\n\x00\xff\x80 tail"
+    open(f1, "wb").write(data1)
+    f2 = os.path.join(tmp, "pic.PNG")
+    data2 = bytes(range(256)) * 4
+    open(f2, "wb").write(data2)
+    steps = [typ("input[name=note]", "my note"), typ("input[name=doc]", f1),
+             typ("input[name=img]", f2), click("input[name=go]")]
+    log = run_page(binary, FORM3, steps)
+    assert len(log) == 1, log
+    method, path, ctype, body = log[0]
+    assert method == "POST" and path == "/up", log
+    assert ctype.startswith("multipart/form-data; boundary="), ctype
+    boundary = ctype.split("boundary=", 1)[1]
+    assert len(boundary) >= 16 and '"' not in boundary and body.count(b"--" + boundary.encode()) == 9, boundary
+    want = multipart_expected(ctype, [
+        ("note", None, None, b"my note"),
+        ("ta", None, None, b"t1\r\nt2"),
+        ("doc", "up.txt", "text/plain", data1),
+        ("img", "pic.PNG", "image/png", data2),
+        ("none", "", "application/octet-stream", b""),
+        ("c", None, None, b"on"),
+        ('we%22ird%0Aname', None, None, b"v"),
+        ("go", None, None, b"Go"),
+    ])
+    assert body == want, (body[:300], want[:300])
+    got = parse_multipart(ctype, body)
+    assert got[2] == ("doc", "up.txt", data1) and got[3] == ("img", "pic.PNG", data2), got
+    assert got[4] == ("none", "", b""), got
+    # two submissions use different boundaries
+    log2 = run_page(binary, FORM3, steps)
+    assert log2[0][2] != ctype
+
+    # formenctype on the submit button wins over the form's urlencoded enctype
+    page = FORM3.replace(' enctype="multipart/form-data"', "").replace(
+        "<input type=submit name=go value=Go>",
+        "<button name=go formenctype='multipart/form-data' value=Go>x</button>")
+    page = page.replace("<form ", "<form enctype='application/x-www-form-urlencoded' ", 1)
+    log = run_page(binary, page, [typ("input[name=doc]", f1), click("button[name=go]")])
+    assert log[0][2].startswith("multipart/form-data; boundary="), log
+    # without multipart enctype a file input sends only the file name (HTML spec)
+    page = FORM3.replace(' enctype="multipart/form-data"', "")
+    log = run_page(binary, page, [typ("input[name=doc]", f1), click("input[name=go]")])
+    assert log[0][2] == "application/x-www-form-urlencoded", log
+    assert log[0][3] == enc([("note", ""), ("ta", "t1\r\nt2"), ("doc", "up.txt"), ("img", ""),
+                             ("none", ""), ("c", "on"), ("we\"ird\nname", "v"), ("go", "Go")]), log
+    # GET never sends file bytes either, only the file name
+    page = page.replace("method=post", "method=get")
+    log = run_page(binary, page, [typ("input[name=doc]", f1), click("input[name=go]")])
+    assert log[0][0] == "GET" and "doc=up.txt&img=&none=&" in log[0][1], log
+
+    # a value attribute is not a file choice: nothing from disk is sent
+    secret = os.path.join(tmp, "secret.txt")
+    open(secret, "wb").write(b"TOPSECRET")
+    page = FORM3.replace("<input type=file name=doc>",
+                         "<input type=file name=doc value='%s'>" % secret)
+    log = run_page(binary, page, [click("input[name=go]")])
+    assert b"TOPSECRET" not in log[0][3] and b'name="doc"; filename=""' in log[0][3], log
+
+    # unreadable, missing, too large (> 8 MiB): no request is sent
+    for bad in (os.path.join(tmp, "missing.bin"), tmp):
+        log = run_page(binary, FORM3, [typ("input[name=doc]", bad), click("input[name=go]")])
+        assert log == [], log
+    big = os.path.join(tmp, "big.bin")
+    with open(big, "wb") as f:
+        f.truncate(8 * 1024 * 1024 + 1)
+    log = run_page(binary, FORM3, [typ("input[name=doc]", big), click("input[name=go]")])
+    assert log == [], len(log)
+    with open(big, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    log = run_page(binary, FORM3, [typ("input[name=doc]", big), click("input[name=go]")])
+    assert len(log) == 1 and len(log[0][3]) > 8 * 1024 * 1024, len(log)
+    # clearing the choice (empty text) sends an empty part again
+    log = run_page(binary, FORM3, [typ("input[name=doc]", f1), typ("input[name=doc]", ""),
+                                   click("input[name=go]")])
+    assert b'name="doc"; filename=""' in log[0][3], log
+
+
+def test_form_file_render(binary):
+    """The file control is drawn like a button with its label (same pixels)."""
+    from PIL import Image
+    tmp = tempfile.mkdtemp()
+    f1 = os.path.join(tmp, "up.txt")
+    open(f1, "wb").write(b"x")
+
+    def shot(html, steps):
+        site = Site({"/f": html.encode()})
+        mcp = Mcp(binary)
+        try:
+            mcp.call("assemblium_navigate", {"url": site.base + "/f"})
+            for tool, args in steps:
+                mcp.call(tool, args)
+            r = mcp.call("assemblium_screenshot", {"width": 400, "height": 200})
+            return Image.open(io.BytesIO(base64.b64decode(r["content"][0]["data"]))).convert("RGB")
+        finally:
+            mcp.close()
+            site.close()
+
+    page = "<body><form><input type=%s %s></form></body>"
+    for label, steps in (("Choose File - No file chosen", []),
+                         ("Choose File - up.txt", [typ("input", f1)])):
+        a = shot(page % ("file", ""), steps)
+        b = shot(page % ("button", "value='%s'" % label), [])
+        assert a.tobytes() == b.tobytes(), label
+    # and it is not a text box any more
+    plain = shot(page % ("text", ""), [])
+    assert plain.tobytes() != shot(page % ("file", ""), []).tobytes()
+
+
+def test_form_file_cdp(binary):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from test_cdp import MinimalWSClient, pick_free_port
+    tmp = tempfile.mkdtemp()
+    f1 = os.path.join(tmp, "cdp.json")
+    data = b'{"a": 1}\r\n'
+    open(f1, "wb").write(data)
+    site = Site({"/f": FORM3.encode()})
+    port = pick_free_port()
+    proc = subprocess.Popen([binary, "--headless", "--remote-debugging-port=%d" % port,
+                             "--width", "800", "--height", "600"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen("http://127.0.0.1:%d/json/version" % port, timeout=1).read()
+                break
+            except Exception:
+                time.sleep(0.05)
+        ws = MinimalWSClient("127.0.0.1", port, "/devtools/page/1")
+        ws.call("Page.enable")
+        ws.call("Page.navigate", {"url": site.base + "/f"})
+        ws.call("DOM.getDocument")
+        q = ws.call("DOM.querySelector", {"nodeId": 1, "selector": "input[name=doc]"})
+        nid = q["result"]["nodeId"]
+        assert nid > 0, q
+        r = ws.call("DOM.setFileInputFiles", {"files": [f1], "nodeId": nid})
+        assert "error" not in r, r
+        g = ws.call("DOM.querySelector", {"nodeId": 1, "selector": "input[name=go]"})["result"]["nodeId"]
+        q = ws.call("DOM.getContentQuads", {"nodeId": g})["result"]["quads"][0]
+        x = (q[0] + q[4]) / 2
+        y = (q[1] + q[5]) / 2
+        for t in ("mousePressed", "mouseReleased"):
+            ws.call("Input.dispatchMouseEvent", {"type": t, "x": x, "y": y, "button": "left",
+                                                 "clickCount": 1})
+        for _ in range(100):
+            if len(site.log) > 1:
+                break
+            time.sleep(0.05)
+        site.log.pop(0)  # the page load
+        assert len(site.log) == 1, site.log
+        assert site.log[0][0] == "POST", site.log
+        ctype, body = site.log[0][2], site.log[0][3]
+        got = parse_multipart(ctype, body)
+        assert ("doc", "cdp.json", data) in got, got
+        assert b"Content-Type: application/json\r\n" in body
+        ws.close()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        site.close()
+
+
 TESTS = {
     "test_form_textarea_select": test_form_textarea_select,
     "test_form_unchecked_radio": test_form_unchecked_radio,
+    "test_form_multipart": test_form_multipart,
+    "test_form_file_render": test_form_file_render,
+    "test_form_file_cdp": test_form_file_cdp,
 }
 
 if __name__ == "__main__":

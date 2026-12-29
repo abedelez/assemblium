@@ -8,6 +8,7 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, str_find_substr_ci, u64_to_dec, dec_to_i64
 extern inflate_gzip, inflate_zlib, inflate_raw
 extern brotli_decompress
+extern g_form_ctype, g_form_ctype_len
 extern tls_write, tls_read
 
 ; ============================================================================
@@ -1580,10 +1581,26 @@ h2_fetch_multi:
     ; 6. If POST: content-type + content-length
     cmp dword [r13 + H2REQ_METHOD], HTTP_POST
     jne .hdrs_ready
+    mov rcx, [rel g_form_ctype_len]
+    test rcx, rcx
+    jnz .custom_ctype
     lea rsi, [rel h2_post_ctype_hdr]
     mov edx, h2_post_ctype_hdr_len
     call mem_copy
     lea rdi, [rax + h2_post_ctype_hdr_len]
+    jmp .ctype_done
+.custom_ctype:
+    ; literal without indexing, name index 31 (content-type), raw string < 127 bytes
+    mov byte [rdi], 0x0F
+    mov byte [rdi + 1], 0x10
+    mov [rdi + 2], cl
+    add rdi, 3
+    mov rsi, [rel g_form_ctype]
+    mov rdx, rcx
+    call mem_copy
+    mov rdx, [rel g_form_ctype_len]
+    lea rdi, [rax + rdx]
+.ctype_done:
 
     ; content-length (index 28 -> 0x0F, 0x0D)
     mov byte [rdi], 0x0F

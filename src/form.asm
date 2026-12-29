@@ -13,7 +13,10 @@ extern dom_get_attr, dom_get_text_content
 extern browser_navigate, browser_navigate_ex
 
 global browser_submit_form, form_radio_select
-extern dom_set_attr
+global form_set_file, form_note_typed, form_file_label, form_files_reset
+extern dom_set_attr, str_len
+extern sys_openat, sys_close, sys_fstat, sys_read_full, sys_getrandom
+extern g_form_ctype, g_form_ctype_len
 
 ; ctx fields
 %define C_BUF       0           ; qword: output buffer
@@ -33,12 +36,28 @@ extern dom_set_attr
 %define C_T0        88          ; qword: type attr ptr
 %define C_T1        96          ; qword: type attr len
 %define C_TMP       104         ; 16 bytes: attr out
-%define CTX_SIZE    256
+%define C_MODE      120         ; dword: 0 urlencoded, 1 multipart/form-data
+%define C_ABORT     124         ; dword: 1 = do not send (unreadable file, buffer full)
+%define C_ALLOC     128         ; qword: bytes mapped for the body buffer
+%define C_CTLEN     136         ; qword: length of the Content-Type value
+%define C_BOUND     144         ; 40 bytes: boundary
+%define C_CT        184         ; 100 bytes: "multipart/form-data; boundary=" + boundary
+%define CTX_SIZE    320
 %define FM_URLBUF   CTX_SIZE
 %define FM_FRAME    (CTX_SIZE + URL_MAX_LEN + 32)
 
 %define FM_VALCAP   65536       ; one text value is cut at 64 KiB
 %define FM_URL_CAP  (1024 * 1024)
+%define FM_FILE_MAX (8 * 1024 * 1024)   ; largest file that is uploaded
+%define FM_MP_CAP   (FM_FILE_MAX + 1024 * 1024)
+%define BOUND_LEN   35
+%define FS_MAX      16
+%define FS_SIZE     576
+%define FS_PTR      0           ; qword: node pointer (0 = free slot)
+%define FS_PLEN     8           ; qword
+%define FS_LLEN     16          ; qword
+%define FS_PATH     24          ; 256 bytes (NUL terminated)
+%define FS_LABEL    280         ; 288 bytes: "Choose File - name"
 %define FM_SCRATCH  (FM_VALCAP * 3)
 
 section .rodata
@@ -60,7 +79,59 @@ s_checkbox:     db "checkbox"
 s_radio:        db "radio"
 s_checked:      db "checked"
 s_on:           db "on"
+s_file:         db "file"
+s_method_post:  db "post"
+s_enctype:      db "enctype"
+s_formenctype:  db "formenctype"
+s_multipart:    db "multipart/form-data"
+s_ct_pre:       db "multipart/form-data; boundary="
+s_ct_pre_len    equ $ - s_ct_pre
+s_bound_pre:    db "----AsmFormBoundary"
+s_dd:           db "--"
+s_crlf:         db 13, 10
+s_crlf2:        db 13, 10, 13, 10
+s_cd:           db 'Content-Disposition: form-data; name="'
+s_cd_len        equ $ - s_cd
+s_fn:           db '"; filename="'
+s_fn_len        equ $ - s_fn
+s_ctype_hdr:    db '"', 13, 10, "Content-Type: "
+s_ctype_hdr_len equ $ - s_ctype_hdr
+s_q_crlf2:      db '"', 13, 10, 13, 10
+s_octet:        db "application/octet-stream"
+s_octet_len     equ $ - s_octet
+s_nofile:       db "Choose File - No file chosen"
+s_nofile_len    equ $ - s_nofile
+s_label_pre:    db "Choose File - "
+s_label_pre_len equ $ - s_label_pre
+hex_lc:         db "0123456789abcdef"
+e_q:            db "%22"
+e_cr:           db "%0D"
+e_lf:           db "%0A"
+; extension -> media type (NUL separated, ends with an empty extension)
+mime_tab:
+    db "txt", 0, "text/plain", 0
+    db "html", 0, "text/html", 0
+    db "htm", 0, "text/html", 0
+    db "css", 0, "text/css", 0
+    db "js", 0, "text/javascript", 0
+    db "json", 0, "application/json", 0
+    db "xml", 0, "text/xml", 0
+    db "csv", 0, "text/csv", 0
+    db "png", 0, "image/png", 0
+    db "jpg", 0, "image/jpeg", 0
+    db "jpeg", 0, "image/jpeg", 0
+    db "gif", 0, "image/gif", 0
+    db "webp", 0, "image/webp", 0
+    db "svg", 0, "image/svg+xml", 0
+    db "pdf", 0, "application/pdf", 0
+    db "zip", 0, "application/zip", 0
+    db 0
+
 s_empty:        db 0
+
+section .bss
+align 8
+g_fsel:         resb FS_MAX * FS_SIZE
 
 section .text
 
@@ -210,6 +281,20 @@ fm_emit:
     mov r12, rdi                ; value ptr (scratch 2)
     mov r13, rdx                ; value len
 
+    cmp dword [r15 + C_MODE], 0
+    je .url
+    call fm_mp_head
+    lea rsi, [rel s_q_crlf2]
+    mov edx, 5
+    call fm_put_str
+    mov rsi, r12
+    mov rdx, r13
+    call fm_put_str
+    lea rsi, [rel s_crlf]
+    mov edx, 2
+    call fm_put_str
+    jmp .done
+.url:
     cmp qword [r15 + C_LEN], 0
     je .enc_name
     mov al, '&'
@@ -428,17 +513,101 @@ browser_submit_form:
 .found_form:
     mov [r15 + C_FORM], r13d
     mov qword [r15 + C_LEN], 0
-    mov qword [r15 + C_CAP], FM_URL_CAP
-    mov rdi, FM_URL_CAP + FM_SCRATCH
+    mov dword [r15 + C_MODE], 0
+    mov dword [r15 + C_ABORT], 0
+    ; multipart only for POST with enctype=multipart/form-data; a submit
+    ; button's formenctype wins over the form's enctype. (GET ignores enctype;
+    ; enctype=text/plain is not implemented and is sent as urlencoded.)
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_method]
+    mov ecx, 6
+    call fm_attr
+    test eax, eax
+    jz .alloc
+    mov rdi, rdx
+    mov rsi, rcx
+    lea rdx, [rel s_method_post]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jz .alloc
+    mov rdi, r12
+    mov esi, [r15 + C_TRIG]
+    lea rdx, [rel s_formenctype]
+    mov ecx, 11
+    call fm_attr
+    test eax, eax
+    jnz .enc_have
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_enctype]
+    mov ecx, 7
+    call fm_attr
+    test eax, eax
+    jz .alloc
+.enc_have:
+    mov rdi, rdx
+    mov rsi, rcx
+    lea rdx, [rel s_multipart]
+    mov ecx, 19
+    call str_eq_ci
+    test eax, eax
+    jz .alloc
+    mov dword [r15 + C_MODE], 1
+.alloc:
+    mov edi, FM_URL_CAP
+    mov eax, FM_MP_CAP
+    cmp dword [r15 + C_MODE], 0
+    cmovne edi, eax
+    mov [r15 + C_CAP], rdi
+    add rdi, FM_SCRATCH
+    mov [r15 + C_ALLOC], rdi
     call mem_alloc_pages
     test rax, rax
     jz .no_form
     mov [r15 + C_BUF], rax
-    add rax, FM_URL_CAP
+    add rax, [r15 + C_CAP]
     mov [r15 + C_SCR1], rax
     add rax, FM_VALCAP
     mov [r15 + C_SCR2], rax
     mov [r15 + C_NODE], r13d
+    cmp dword [r15 + C_MODE], 0
+    je .walk
+    ; random boundary: fixed prefix + 16 hex digits
+    lea rdi, [r15 + C_TMP]
+    mov esi, 8
+    xor edx, edx
+    call sys_getrandom
+    lea rdi, [r15 + C_BOUND]
+    lea rsi, [rel s_bound_pre]
+    mov edx, 19
+    call mem_copy
+    xor ecx, ecx
+    lea r8, [rel hex_lc]
+.hex:
+    cmp ecx, 8
+    jae .hex_done
+    movzx eax, byte [r15 + C_TMP + rcx]
+    mov edx, eax
+    shr edx, 4
+    mov dl, [r8 + rdx]
+    mov [r15 + C_BOUND + 19 + rcx * 2], dl
+    and eax, 15
+    mov al, [r8 + rax]
+    mov [r15 + C_BOUND + 20 + rcx * 2], al
+    inc ecx
+    jmp .hex
+.hex_done:
+    lea rdi, [r15 + C_CT]
+    lea rsi, [rel s_ct_pre]
+    mov edx, s_ct_pre_len
+    call mem_copy
+    lea rdi, [r15 + C_CT + s_ct_pre_len]
+    lea rsi, [r15 + C_BOUND]
+    mov edx, BOUND_LEN
+    call mem_copy
+    mov qword [r15 + C_CTLEN], s_ct_pre_len + BOUND_LEN
 
 .walk:
     mov rdi, r12
@@ -575,6 +744,11 @@ browser_submit_form:
     call fm_type_is
     test eax, eax
     jnz .i_check
+    lea rdx, [rel s_file]
+    mov ecx, 4
+    call fm_type_is
+    test eax, eax
+    jnz .i_file
 .i_text:
     mov rsi, [r14 + NODE_INPUT_BUF]
     test rsi, rsi
@@ -584,6 +758,26 @@ browser_submit_form:
     jmp .walk
 .i_attr:
     call fm_emit_value_attr
+    jmp .walk
+.i_file:
+    ; the path comes only from the file table (MCP type / CDP), never from a
+    ; value attribute, so a page cannot pick a file by itself
+    mov rdi, r14
+    call fm_file_lookup
+    cmp dword [r15 + C_MODE], 0
+    jne .i_file_mp
+    lea rsi, [rel s_empty]
+    xor edx, edx
+    test rax, rax
+    jz .i_file_emit
+    lea rsi, [rax + FS_PATH]
+    mov rdx, [rax + FS_PLEN]
+    call fm_basename
+.i_file_emit:
+    call fm_emit                ; urlencoded / GET: only the file name is sent
+    jmp .walk
+.i_file_mp:
+    call fm_emit_file
     jmp .walk
 .i_check:
     ; only checked boxes are sent; without a value attribute the value is "on"
@@ -616,6 +810,23 @@ browser_submit_form:
     jmp .walk
 
 .walk_done:
+    cmp dword [r15 + C_MODE], 0
+    je .wd_end
+    lea rsi, [rel s_dd]
+    mov edx, 2
+    call fm_put_str
+    lea rsi, [r15 + C_BOUND]
+    mov edx, BOUND_LEN
+    call fm_put_str
+    lea rsi, [rel s_dd]
+    mov edx, 2
+    call fm_put_str
+    lea rsi, [rel s_crlf]
+    mov edx, 2
+    call fm_put_str
+.wd_end:
+    cmp dword [r15 + C_ABORT], 0
+    jne .fail                   ; unreadable or too large file: send nothing
     ; --- action URL ---
     mov rdi, r12
     mov esi, r13d
@@ -648,6 +859,13 @@ browser_submit_form:
     test eax, eax
     jz .do_get
 
+    cmp dword [r15 + C_MODE], 0
+    je .post_go
+    lea rax, [r15 + C_CT]
+    mov [rel g_form_ctype], rax
+    mov rax, [r15 + C_CTLEN]
+    mov [rel g_form_ctype_len], rax
+.post_go:
     sub rsp, 16
     mov qword [rsp], 1
     mov rdi, rbx
@@ -658,6 +876,7 @@ browser_submit_form:
     mov r9, [r15 + C_LEN]
     call browser_navigate_ex
     add rsp, 16
+    mov qword [rel g_form_ctype_len], 0
     mov r14, rax
     jmp .free
 
@@ -692,7 +911,7 @@ browser_submit_form:
     mov r14, -1
 .free:
     mov rdi, [r15 + C_BUF]
-    mov rsi, FM_URL_CAP + FM_SCRATCH
+    mov rsi, [r15 + C_ALLOC]
     call mem_free_pages
     mov rax, r14
     jmp .done
@@ -923,6 +1142,436 @@ form_radio_select:
 .ret:
     add rsp, 48
     pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_put_str(rsi=src, rdx=len): append bytes; a full buffer aborts the submit.
+; ----------------------------------------------------------------------------
+fm_put_str:
+    mov rax, [r15 + C_LEN]
+    add rax, rdx
+    cmp rax, [r15 + C_CAP]
+    ja .ovf
+    push rdx
+    mov rdi, [r15 + C_BUF]
+    add rdi, [r15 + C_LEN]
+    call mem_copy
+    pop rdx
+    add [r15 + C_LEN], rdx
+    ret
+.ovf:
+    mov dword [r15 + C_ABORT], 1
+    ret
+
+; fm_put_esc(rsi=src, rdx=len): append a name/filename for a Content-Disposition
+; header: " CR LF become %22 %0D %0A.
+fm_put_esc:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rsi
+    mov r12, rdx
+.l:
+    test r12, r12
+    jz .d
+    movzx eax, byte [rbx]
+    lea rsi, [rel e_q]
+    cmp al, '"'
+    je .esc
+    lea rsi, [rel e_cr]
+    cmp al, 13
+    je .esc
+    lea rsi, [rel e_lf]
+    cmp al, 10
+    je .esc
+    mov rsi, rbx
+    mov edx, 1
+    jmp .put
+.esc:
+    mov edx, 3
+.put:
+    call fm_put_str
+    inc rbx
+    dec r12
+    jmp .l
+.d:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; fm_mp_head(): "--boundary CRLF Content-Disposition: form-data; name=\"" + name
+fm_mp_head:
+    push rbx
+    lea rsi, [rel s_dd]
+    mov edx, 2
+    call fm_put_str
+    lea rsi, [r15 + C_BOUND]
+    mov edx, BOUND_LEN
+    call fm_put_str
+    lea rsi, [rel s_crlf]
+    mov edx, 2
+    call fm_put_str
+    lea rsi, [rel s_cd]
+    mov edx, s_cd_len
+    call fm_put_str
+    mov rsi, [r15 + C_NAME]
+    mov rdx, [r15 + C_NAMEL]
+    call fm_put_esc
+    pop rbx
+    ret
+
+; fm_basename(rsi=path, rdx=len) -> rsi, rdx = part after the last '/'
+fm_basename:
+    mov rcx, rdx
+.l:
+    test rcx, rcx
+    jz .ret
+    cmp byte [rsi + rcx - 1], '/'
+    je .cut
+    dec rcx
+    jmp .l
+.cut:
+    add rsi, rcx
+    sub rdx, rcx
+.ret:
+    ret
+
+; fm_mime(rdi=file name, rsi=len) -> rax=ptr, rdx=len of the media type
+fm_mime:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov r13, rdi
+    mov r14, rsi
+    mov rcx, r14
+.d:
+    test rcx, rcx
+    jz .def
+    dec rcx
+    cmp byte [r13 + rcx], '.'
+    jne .d
+    lea rbx, [r13 + rcx + 1]
+    mov r12, r14
+    sub r12, rcx
+    dec r12
+    jz .def
+    lea r13, [rel mime_tab]
+.t:
+    cmp byte [r13], 0
+    je .def
+    mov rdi, r13
+    call str_len
+    mov r14, rax
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call str_eq_ci
+    lea r13, [r13 + r14 + 1]
+    test eax, eax
+    jnz .hit
+    mov rdi, r13
+    call str_len
+    lea r13, [r13 + rax + 1]
+    jmp .t
+.hit:
+    mov rdi, r13
+    call str_len
+    mov rdx, rax
+    mov rax, r13
+    jmp .ret
+.def:
+    lea rax, [rel s_octet]
+    mov edx, s_octet_len
+.ret:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; fm_file_hdr(rsi=file name, rdx=len): headers of a file part (up to the blank line)
+fm_file_hdr:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rsi
+    mov r12, rdx
+    call fm_mp_head
+    lea rsi, [rel s_fn]
+    mov edx, s_fn_len
+    call fm_put_str
+    mov rsi, rbx
+    mov rdx, r12
+    call fm_put_esc
+    lea rsi, [rel s_ctype_hdr]
+    mov edx, s_ctype_hdr_len
+    call fm_put_str
+    mov rdi, rbx
+    mov rsi, r12
+    call fm_mime
+    mov rsi, rax
+    call fm_put_str
+    lea rsi, [rel s_crlf2]
+    mov edx, 4
+    call fm_put_str
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_emit_file(r14=node ptr): multipart part for an <input type=file>.
+; No file chosen: empty filename, application/octet-stream, no data.
+; File chosen: bytes are read from disk (at most FM_FILE_MAX = 8 MiB). If the
+; file cannot be opened, read or is larger, C_ABORT is set and no request is sent.
+; ----------------------------------------------------------------------------
+fm_emit_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 168                ; [0]=fd, stat buffer at +16
+    mov rdi, r14
+    call fm_file_lookup
+    test rax, rax
+    jnz .have
+    lea rsi, [rel s_empty]
+    xor edx, edx
+    call fm_file_hdr
+    jmp .crlf
+.have:
+    mov rbx, rax
+    mov edi, AT_FDCWD
+    lea rsi, [rbx + FS_PATH]
+    xor edx, edx
+    xor ecx, ecx
+    call sys_openat
+    test rax, rax
+    js .err
+    mov r12d, eax
+    mov edi, r12d
+    lea rsi, [rsp + 16]
+    call sys_fstat
+    test rax, rax
+    js .close_err
+    mov r13, [rsp + 16 + STAT_ST_SIZE]
+    cmp r13, FM_FILE_MAX
+    ja .close_err               ; also catches a negative size
+    mov rax, [r15 + C_CAP]
+    sub rax, [r15 + C_LEN]
+    sub rax, 4096               ; room for the part headers and the trailer
+    jbe .close_err
+    cmp rax, r13
+    jb .close_err
+    lea rsi, [rbx + FS_PATH]
+    mov rdx, [rbx + FS_PLEN]
+    call fm_basename
+    call fm_file_hdr
+    test r13, r13
+    jz .read_done
+    mov edi, r12d
+    mov rsi, [r15 + C_BUF]
+    add rsi, [r15 + C_LEN]
+    mov rdx, r13
+    call sys_read_full
+    test rax, rax
+    js .close_err
+    add [r15 + C_LEN], rax
+.read_done:
+    mov edi, r12d
+    call sys_close
+.crlf:
+    lea rsi, [rel s_crlf]
+    mov edx, 2
+    call fm_put_str
+    jmp .ret
+.close_err:
+    mov edi, r12d
+    call sys_close
+.err:
+    mov dword [r15 + C_ABORT], 1
+.ret:
+    add rsp, 168
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; File table: the path of the file chosen for an <input type=file>, keyed by the
+; node's address. Only form_set_file writes it (MCP type, CDP
+; DOM.setFileInputFiles). Page script cannot change it. It is emptied on navigation.
+; ----------------------------------------------------------------------------
+; fm_file_lookup(rdi=node ptr) -> rax = entry or 0
+fm_file_lookup:
+    lea rax, [rel g_fsel]
+    xor ecx, ecx
+.l:
+    cmp rdi, [rax + FS_PTR]
+    je .ret
+    add rax, FS_SIZE
+    inc ecx
+    cmp ecx, FS_MAX
+    jb .l
+    xor eax, eax
+.ret:
+    ret
+
+; form_files_reset()
+form_files_reset:
+    lea rax, [rel g_fsel]
+    xor ecx, ecx
+.l:
+    mov qword [rax + FS_PTR], 0
+    add rax, FS_SIZE
+    inc ecx
+    cmp ecx, FS_MAX
+    jb .l
+    ret
+
+; form_set_file(rdi=node ptr, rsi=path, rdx=len) -> eax=1 ok, 0 table full.
+; len 0 clears the choice.
+form_set_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov eax, 255
+    cmp r14, rax
+    cmova r14, rax
+    lea rbx, [rel g_fsel]
+    xor ecx, ecx
+    xor r8d, r8d                ; first free slot
+.scan:
+    cmp ecx, FS_MAX
+    jae .new
+    imul rax, rcx, FS_SIZE
+    lea rdx, [rbx + rax]
+    mov rax, [rdx + FS_PTR]
+    cmp rax, r12
+    je .found
+    test rax, rax
+    jnz .nx
+    test r8, r8
+    jnz .nx
+    mov r8, rdx
+.nx:
+    inc ecx
+    jmp .scan
+.new:
+    test r8, r8
+    jz .fail
+    mov rdx, r8
+.found:
+    mov rbx, rdx
+    test r14, r14
+    jz .clear
+    mov [rbx + FS_PTR], r12
+    mov [rbx + FS_PLEN], r14
+    lea rdi, [rbx + FS_PATH]
+    mov rsi, r13
+    mov rdx, r14
+    call mem_copy
+    mov byte [rbx + FS_PATH + r14], 0
+    ; label "Choose File - <name>"
+    lea rdi, [rbx + FS_LABEL]
+    lea rsi, [rel s_label_pre]
+    mov edx, s_label_pre_len
+    call mem_copy
+    lea rsi, [rbx + FS_PATH]
+    mov rdx, r14
+    call fm_basename
+    lea rdi, [rbx + FS_LABEL + s_label_pre_len]
+    mov r13, rdx
+    call mem_copy
+    add r13, s_label_pre_len
+    mov [rbx + FS_LLEN], r13
+    mov eax, 1
+    jmp .ret
+.clear:
+    mov qword [rbx + FS_PTR], 0
+    mov eax, 1
+    jmp .ret
+.fail:
+    xor eax, eax
+.ret:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; form_file_label(rdi=node ptr) -> rax=ptr, rdx=len: text of the file control
+form_file_label:
+    call fm_file_lookup
+    test rax, rax
+    jz .none
+    mov rdx, [rax + FS_LLEN]
+    add rax, FS_LABEL
+    ret
+.none:
+    lea rax, [rel s_nofile]
+    mov edx, s_nofile_len
+    ret
+
+; form_note_typed(rdi=doc, esi=node, rdx=text, rcx=len): text typed into a node
+; (MCP assemblium_type). For <input type=file> the text is the file path.
+form_note_typed:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14, rcx
+    test esi, esi
+    js .ret
+    cmp esi, [rbx + DOC_NODE_COUNT]
+    jae .ret
+    movsxd rax, esi
+    shl rax, 7
+    add rax, [rbx + DOC_NODES_PTR]
+    cmp dword [rax + NODE_TAG_ID], TAG_INPUT
+    jne .ret
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .ret
+    mov rdi, rdx
+    mov rsi, rcx
+    lea rdx, [rel s_file]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jz .ret
+    movsxd rdi, r12d
+    shl rdi, 7
+    add rdi, [rbx + DOC_NODES_PTR]
+    mov rsi, r13
+    mov rdx, r14
+    call form_set_file
+.ret:
+    add rsp, 8
     pop r14
     pop r13
     pop r12

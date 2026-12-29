@@ -26,7 +26,7 @@ extern sys_nanosleep, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, arena_alloc
 extern str_len, str_eq, str_eq_ci, str_find_substr, u64_to_dec, i64_to_dec, dec_to_i64
 extern url_resolve
-extern form_radio_select
+extern form_radio_select, form_note_typed
 extern browser_navigate, browser_submit_form
 extern cli_render_markdown, cli_render_links
 extern fb_resize, layout_build, layout_paint
@@ -2089,6 +2089,13 @@ mcp_dispatch_line:
     mov byte [rdi + rbx], 0
     mov [rdx + NODE_INPUT_LEN], ebx
     mov [r12 + BS_FOCUSED_NODE], r14d
+
+    ; <input type=file>: the typed text is the path of the file to upload
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    mov rdx, r13
+    mov rcx, rbx
+    call form_note_typed
 
     ; Sync "value" attribute so JS/a11y see typed text
     lea rdi, [r12 + BS_DOC]
