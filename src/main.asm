@@ -27,6 +27,7 @@ extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
+extern g_click_prevented
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
@@ -4944,6 +4945,8 @@ gui_handle_event:
     call js_trigger_click
     test rax, rax
     jz .follow_href
+    cmp dword [rel g_click_prevented], 0    ; no preventDefault: the link default action runs
+    je .follow_href
     cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
     je .cont
     lea rdi, [r12 + BS_DOC]
