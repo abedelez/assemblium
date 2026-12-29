@@ -924,6 +924,9 @@ def test_rtl_direction():
         ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
         # A neutral between Latin text and RTL text takes the base direction.
         ("colon after Latin", f'<p dir="rtl" style="text-align:left">abc: {A}</p>', f"<p>{A} :abc</p>"),
+        # A closing bracket right after an RTL run joins it when its opener is inside the run (UAX #9 N0).
+        ("bracket pair at run end", f"<p>{A} ({B})</p>", f'<p dir="rtl" style="text-align:left">{A} ({B})</p>'),
+        ("square bracket pair at run end", f"<p>{A} [{B}]</p>", f'<p dir="rtl" style="text-align:left">{A} [{B}]</p>'),
         # Inline boxes: an RTL box and an LTR box swap places; Latin boxes keep their reading order.
         ("inline order mixed", f'<p dir="rtl" style="text-align:left"><b>{A}</b> two</p>',
          f'<p><span>two</span> <b>{A}</b></p>'),
@@ -971,8 +974,11 @@ def test_bidi_auto_and_lang():
         ("dir=auto inherited by text of child", "", f'<p dir="auto"><b>{A}</b> abc</p>', f'<p dir="rtl"><b>{A}</b> abc</p>'),
         ("plaintext rtl", pt, f'<p class="pt">{A} abc</p>', f'<p dir="rtl">{A} abc</p>'),
         ("plaintext ltr", pt, f'<p class="pt">abc {A}</p>', f"<p>abc {A}</p>"),
-        ("plaintext on inline in block", pt, f'<h3 class="pt"><a class="pt" href="#">{A} abc</a></h3>',
-         f'<h3 dir="rtl"><a href="#">{A} abc</a></h3>'),
+        # The blog title markup: a block link inside a heading, both plaintext.
+        ("plaintext block link in heading", pt + ".pt a{display:block}", f'<h3 class="pt"><a class="pt" href="#">{A} abc</a></h3>',
+         f'<h3><a dir="rtl" style="display:block" href="#">{A} abc</a></h3>'),
+        ("plaintext block link, Latin first", pt + ".pt a{display:block}", f'<h3 class="pt"><a class="pt" href="#">abc {A}</a></h3>',
+         '<h3><a style="display:block" href="#">abc ' + A + '</a></h3>'),
         ("plaintext, text-align:left stays left", ".pt{unicode-bidi:plaintext;text-align:left}",
          f'<p class="pt">{A}</p>', f'<p dir="rtl" style="text-align:left">{A}</p>'),
         ("lang match", lang, '<p lang="fa">abc</p>', f"<p{blue}>abc</p>"),

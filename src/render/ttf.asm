@@ -3107,7 +3107,7 @@ ttf_shape_bidi:
     lea ebx, [r12d + 1]         ; j = run_start + 1
 .bidi_ext:
     cmp ebx, ebp
-    jge .bidi_rev
+    jge .bidi_close_br
     mov edi, [r14 + rbx * 4]
     call _ttf_is_rtl
     test eax, eax
@@ -3119,9 +3119,50 @@ ttf_shape_bidi:
     mov edi, [r14 + rbx * 4]
     call _ttf_is_bidi_neutral
     test eax, eax
-    jz .bidi_rev                ; LTR char terminates RTL run
+    jz .bidi_close_br           ; LTR char terminates RTL run
     inc ebx
     jmp .bidi_ext
+
+    ; Paired brackets (rule N0): a closing ) ] } right after the run, whose opener lies
+    ; inside the run, joins the run, so the pair is mirrored and stays together.
+    ; shortcut: only a bracket directly after the run; pairs are not matched across lines
+.bidi_close_br:
+    lea eax, [r13d + 1]
+    cmp eax, ebp
+    jge .bidi_rev
+    mov edi, [r14 + rax * 4]
+    mov esi, '('
+    cmp edi, ')'
+    je .bcb_count
+    mov esi, '['
+    cmp edi, ']'
+    je .bcb_count
+    mov esi, '{'
+    cmp edi, '}'
+    jne .bidi_rev
+.bcb_count:
+    xor ecx, ecx                ; openers minus closers inside the run
+    mov edx, r12d
+.bcb_lp:
+    cmp edx, r13d
+    jg .bcb_chk
+    mov eax, [r14 + rdx * 4]
+    cmp eax, esi
+    jne .bcb_c
+    inc ecx
+    jmp .bcb_n
+.bcb_c:
+    cmp eax, edi
+    jne .bcb_n
+    dec ecx
+.bcb_n:
+    inc edx
+    jmp .bcb_lp
+.bcb_chk:
+    test ecx, ecx
+    jle .bidi_rev
+    inc r13d
+    jmp .bidi_close_br
 
 .bidi_rev:
     ; Reverse out_cps[r12d .. r13d] in-place and mirror paired brackets
