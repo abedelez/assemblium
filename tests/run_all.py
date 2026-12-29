@@ -919,6 +919,15 @@ def test_rtl_direction():
         # A grid (the column count shares bytes with other node data) must stay left-to-right.
         ("grid stays ltr", '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p>hello abc</p></div><div>x</div></div>',
          '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p style="text-align:left">hello abc</p></div><div>x</div></div>'),
+        # RTL containers: grid tracks and flex items start at the right edge.
+        ("rtl grid order", '<div dir="rtl" style="display:grid;grid-template-columns:1fr 1fr"><div style="text-align:left">A</div><div style="text-align:left">B</div></div>',
+         '<div style="display:grid;grid-template-columns:1fr 1fr"><div style="text-align:left">B</div><div style="text-align:left">A</div></div>'),
+        ("rtl flex row", '<div dir="rtl" style="display:flex;gap:10px"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px;justify-content:flex-end"><div>3</div><div>2</div><div>1</div></div>'),
+        ("rtl flex end", '<div dir="rtl" style="display:flex;gap:10px;justify-content:flex-end"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px"><div>3</div><div>2</div><div>1</div></div>'),
+        ("row-reverse in rtl", '<div dir="rtl" style="display:flex;gap:10px;flex-direction:row-reverse"><div>1</div><div>2</div><div>3</div></div>',
+         '<div style="display:flex;gap:10px"><div>1</div><div>2</div><div>3</div></div>'),
         # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
         ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
         ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
@@ -937,7 +946,7 @@ def test_rtl_direction():
         assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
         assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
             "base direction does not change the order of mixed text"
-    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid, start/end/left/right, inheritance, inline order)")
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid and flex order, start/end/left/right, inheritance, inline order)")
 
 
 if __name__ == "__main__":

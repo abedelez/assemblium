@@ -3665,6 +3665,12 @@ lay_layout_flex:
     mov [rbp - 120], ecx        ; rev (1 for row-reverse / column-reverse)
     and eax, 0x7F
     mov [rbp - 44], eax         ; dir (FLEX_DIR_ROW / FLEX_DIR_COL)
+    test eax, eax               ; FLEX_DIR_ROW: an RTL container starts at the right (reverse order)
+    jnz .rtl_row_done
+    test byte [rdi + NODE_STYLE_ALIGN], ALIGN_RTL
+    jz .rtl_row_done
+    xor dword [rbp - 120], 1
+.rtl_row_done:
     movzx eax, byte [rdi + NODE_STYLE_FLEX_JUST]
     mov [rbp - 48], eax         ; just
     movzx eax, byte [rdi + NODE_STYLE_FLEX_ALIGN]
@@ -4354,6 +4360,18 @@ lay_layout_flex:
     mov r10d, [rbp - 68]        ; start_x = orig_left
     mov r11d, [rbp - 56]        ; step_gap = col_gap
     mov ecx, [rbp - 48]         ; just
+    cmp dword [rbp - 120], 0
+    je .pj_dispatch
+    ; Reversed main axis (row-reverse, or RTL row): flex-start is the right edge
+    test ecx, ecx
+    jnz .pj_rev_end
+    mov ecx, FLEX_JUST_END
+    jmp .pj_dispatch
+.pj_rev_end:
+    cmp ecx, FLEX_JUST_END
+    jne .pj_dispatch
+    xor ecx, ecx
+.pj_dispatch:
     cmp ecx, FLEX_JUST_CENTER
     je .pj_center
     cmp ecx, FLEX_JUST_END
@@ -4743,6 +4761,23 @@ lay_layout_flex:
     pop r12
     pop rbp
     ret
+
+; Mirror a grid cell box [x, r) inside the grid container when its direction is RTL.
+; %1 = x register, %2 = right-edge register. Uses edi, [rbp-52] = orig_left, [rbp-56] = orig_right,
+; [rbp-760] = container node.
+%macro GRID_RTL_MIRROR 2
+    mov rdi, [rbp - 760]
+    test byte [rdi + NODE_STYLE_ALIGN], ALIGN_RTL
+    jz %%skip
+    mov edi, [rbp - 52]
+    add edi, [rbp - 56]         ; left + right
+    xchg %1, %2
+    neg %1
+    add %1, edi                 ; new x = left + right - old right
+    neg %2
+    add %2, edi                 ; new right = left + right - old x
+%%skip:
+%endmacro
 
 ; ============================================================================
 ; Internal helper: lay_layout_grid(rbx=ctx, rdi=container_node_ptr)
@@ -5143,6 +5178,7 @@ lay_layout_grid:
     jl .gmr1_walk
     mov edx, [rbp - 56]
 .gmr1_walk:
+    GRID_RTL_MIRROR eax, edx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], edx
     mov [rbx + LCTX_CUR_X], eax
@@ -5332,6 +5368,7 @@ lay_layout_grid:
     jl .gmr2_walk
     mov edx, [rbp - 56]
 .gmr2_walk:
+    GRID_RTL_MIRROR eax, edx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], edx
     mov [rbx + LCTX_CUR_X], eax
@@ -5489,6 +5526,7 @@ lay_layout_grid:
     jl .gcr_ok
     mov ecx, [rbp - 56]
 .gcr_ok:
+    GRID_RTL_MIRROR eax, ecx
     mov [rbx + LCTX_LEFT_X], eax
     mov [rbx + LCTX_RIGHT_X], ecx
     mov [rbx + LCTX_CUR_X], eax
