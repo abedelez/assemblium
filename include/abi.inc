@@ -236,6 +236,9 @@
 %define ALIGN_LEFT              0
 %define ALIGN_CENTER            1
 %define ALIGN_RIGHT             2
+%define ALIGN_START             3       ; text-align:start (left in LTR, right in RTL); default
+%define ALIGN_END               4       ; text-align:end
+%define ALIGN_RTL               0x80    ; bit 7 of NODE_STYLE_ALIGN: CSS direction is rtl (inherited with the byte)
 
 ; Style flags
 %define SFLAG_HAS_FG            0x01
@@ -360,7 +363,8 @@
 %define CE_AFT_OFF_Y            348     ; dword (signed px vertical offset for ::after)
 %define CE_CLIP_INSET_Y         352     ; dword (clip-path: inset(Ypx ...) top/bottom clip inset)
 %define CE_BG_SIZE_W            356     ; dword (>0 = explicit px, <0 = -(inset_px from 100%))
-%define CE_SIZE                 368
+%define CE_GRID_TRACKS          368     ; dword count n (0 = none), then 8 dwords: >0 fixed px, <0 = -(weight fr * 100)
+%define CE_SIZE                 408
 
 ; Pseudo-element box flags (CE_BEF_FLAGS / CE_AFT_FLAGS)
 %define CEPF_ABS                0x01
