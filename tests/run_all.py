@@ -1059,6 +1059,47 @@ def test_font_face_family():
     print("[PASS] @font-face: per-family selection (unused face, two families, name matching, bold face)")
 
 
+def test_font_shorthand_family():
+    """The font shorthand sets the web font family like font-family does.
+
+    Each shorthand case is compared with a longhand page of the same metrics.
+    """
+    serif = "file:///usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+
+    def shot(td, name, css, body):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>@font-face{font-family:Fa;src:url(%s) format("truetype")}'
+                    'body{margin:10px;font-size:26px;background:#fff}p{margin:4px 0}%s</style><body>%s</body>' % (serif, css, body))
+        r = run_cmd([BIN, "--headless", "--width", "420", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    body = '<p class="w">Hamburgefonstiv 0123</p>'
+    cases = (
+        ("size+family", ".w{font:26px Fa}", ".w{font-family:Fa;font-size:26px}"),
+        ("weight+line-height", ".w{font:400 26px/1.25 Fa,sans-serif}", ".w{font-family:Fa,sans-serif;font-size:26px;line-height:1.25}"),
+        ("spaced slash", ".w{font:26px / 1.25 Fa}", ".w{font-family:Fa;font-size:26px;line-height:1.25}"),
+        ("clamp size", ".w{font:400 clamp(20px,3vw,26px)/1.25 Fa,Vazirmatn,sans-serif}",
+         ".w{font-family:Fa,Vazirmatn,sans-serif;font-size:clamp(20px,3vw,26px);line-height:1.25}"),
+        ("quoted, case", ".w{font:700 26px/1 'FA'}", ".w{font-family:'FA';font-size:26px;line-height:1;font-weight:700}"),
+        ("style and weight words", ".w{font:italic bold 26px Fa}", ".w{font-family:Fa;font-size:26px;font-weight:bold;font-style:italic}"),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        base = shot(td, "base", "", body)
+        for name, short, long_ in cases:
+            got = shot(td, "s_" + name.replace(" ", "_"), short, body)
+            ref = shot(td, "l_" + name.replace(" ", "_"), long_, body)
+            assert got == ref, f"font shorthand differs from longhand: {name}"
+            assert got != base, f"font shorthand did not select the web font: {name}"
+        # a later shorthand without the family clears the web font
+        reset = shot(td, "reset", ".w{font-family:Fa}.w{font:26px sans-serif}", body)
+        assert reset == shot(td, "reset_ref", ".w{font:26px sans-serif}", body), "font shorthand kept the earlier web font family"
+    print(f"[PASS] font shorthand: web font family ({len(cases)} cases and the reset)")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -1072,6 +1113,7 @@ if __name__ == "__main__":
     test_rtl_direction()
     test_svg_css_paint()
     test_font_face_family()
+    test_font_shorthand_family()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

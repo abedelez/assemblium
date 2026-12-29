@@ -6664,6 +6664,134 @@ _css_check_serif_family:
     ret
 
 ; ============================================================================
+; _css_font_fam_start(rdi=value ptr, rsi=value len) -> rax = offset of the font-family list in
+; a font shorthand value, that is, the text after font-size[/line-height]. Returns len when
+; no font-size is found. Only a number or a calc/clamp/min/max token counts as the size; a
+; token of exactly three characters like 400 or 700 is a weight. Clobbers rcx, rdx, r8.
+; ============================================================================
+_css_font_fam_start:
+    xor eax, eax
+.tok:
+    cmp rax, rsi
+    jae .none
+    cmp byte [rdi + rax], ' '
+    ja .tstart
+    inc rax
+    jmp .tok
+.tstart:
+    mov r8, rax                 ; token start
+    xor ecx, ecx                ; paren depth
+.te:
+    cmp rax, rsi
+    jae .tend
+    movzx edx, byte [rdi + rax]
+    cmp dl, '('
+    jne .te_rp
+    inc ecx
+    jmp .te_i
+.te_rp:
+    cmp dl, ')'
+    jne .te_sp
+    test ecx, ecx
+    jz .te_i
+    dec ecx
+    jmp .te_i
+.te_sp:
+    test ecx, ecx
+    jnz .te_i
+    cmp dl, ' '
+    jbe .tend
+.te_i:
+    inc rax
+    jmp .te
+.tend:                          ; token is [r8, rax)
+    movzx edx, byte [rdi + r8]
+    cmp dl, '.'
+    je .num
+    cmp dl, '0'
+    jb .func
+    cmp dl, '9'
+    ja .func
+.num:
+    mov rcx, rax
+    sub rcx, r8
+    cmp rcx, 3
+    jne .size
+    cmp dl, '1'
+    jb .size
+    cmp byte [rdi + r8 + 1], '0'
+    jne .size
+    cmp byte [rdi + r8 + 2], '0'
+    jne .size
+    jmp .tok                    ; weight 100..900
+.func:
+    or dl, 0x20
+    cmp dl, 'c'
+    je .has_paren
+    cmp dl, 'm'
+    jne .tok
+.has_paren:
+    mov rcx, r8
+.hp:
+    cmp rcx, rax
+    jae .tok
+    cmp byte [rdi + rcx], '('
+    je .size
+    inc rcx
+    jmp .hp
+.size:
+    cmp byte [rdi + rax - 1], '/'
+    je .lh                      ; "26px/ 1.2": the line-height is the next token
+    mov rcx, rax
+.sl_ws:
+    cmp rcx, rsi
+    jae .ret
+    cmp byte [rdi + rcx], ' '
+    ja .sl_chk
+    inc rcx
+    jmp .sl_ws
+.sl_chk:
+    cmp byte [rdi + rcx], '/'
+    jne .ret
+    lea rax, [rcx + 1]
+.lh:
+    cmp rax, rsi
+    jae .ret
+    cmp byte [rdi + rax], ' '
+    ja .lh_t
+    inc rax
+    jmp .lh
+.lh_t:
+    xor ecx, ecx
+.lh_e:
+    cmp rax, rsi
+    jae .ret
+    movzx edx, byte [rdi + rax]
+    cmp dl, '('
+    jne .lh_rp
+    inc ecx
+    jmp .lh_i
+.lh_rp:
+    cmp dl, ')'
+    jne .lh_sp
+    test ecx, ecx
+    jz .lh_i
+    dec ecx
+    jmp .lh_i
+.lh_sp:
+    test ecx, ecx
+    jnz .lh_i
+    cmp dl, ' '
+    jbe .ret
+.lh_i:
+    inc rax
+    jmp .lh_e
+.none:
+    mov rax, rsi
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: css_parse_font_shorthand(rdi=node, rsi=ext, rdx=val, rcx=len)
 ; ============================================================================
 css_parse_font_shorthand:
@@ -6711,6 +6839,18 @@ css_parse_font_shorthand:
     jmp .done
 
 .chk_mono:
+    ; The family list sets the web font (see css_hash_family), as the font-family property does.
+    test r15, r15
+    jz .chk_mono2
+    mov rdi, r12
+    mov rsi, r13
+    call _css_font_fam_start
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    sub rsi, rax
+    call css_hash_family
+    mov [r15 + CE_FONT_HASH], eax
+.chk_mono2:
     mov rdi, r12
     mov rsi, r13
     call _css_check_mono_family
