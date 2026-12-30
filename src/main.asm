@@ -3644,9 +3644,7 @@ browser_load_css_masks:
     push rdx
     push rsi
     mov rdi, [rsp + 24 + URL_SIZE + rax + 0]
-    mov rcx, rdx
-    mov rdx, rsi
-    mov rsi, rcx
+    ; str_ncmp(rdi=queued_ptr, rsi=current_ptr, rdx=len)
     call str_ncmp
     pop rsi
     pop rdx
