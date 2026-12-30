@@ -8,6 +8,8 @@ extern dom_get_attr, dom_tag_from_name, data_uri_decode
 extern dom_get_shadow_root, dom_get_shadow_host
 extern mem_alloc_pages, mem_free_pages
 extern arena_strdup, arena_alloc, arena_alloc_unaligned, mem_copy, mem_zero
+extern url_parse, url_resolve
+extern ttf_sys_family, ttf_stack_add, g_ttf_gen
 extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u64
 
 ; Reserved slot in DomDoc (bytes 152..255, after DOC_SHADOW_MAP_PTR/DOC_SHADOW_HOST_PTR)
@@ -62,6 +64,11 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_SHADOW_INSET   0x02000000
 %define CEPM_HAS_MASK       0x04000000
 %define CEPM_SERIF          0x08000000
+%define FF_MAX              32
+%define FSTK_MAX 128
+%define FSTK_STRIDE 256
+%define FFR_POOL            8192            ; unicode-range pairs (lo, hi) shared by all faces
+%define FF_STRIDE           256
 %define CEPM_BASIS_ZERO     0x10000000
 %define CEPM_ROTATED        0x20000000
 
@@ -118,8 +125,17 @@ g_import_count:     resd 1
 g_ext_import_count: resd 1
 g_import_lens:      resd CSS_MAX_IMPORTS
 g_import_urls:      resb (CSS_MAX_IMPORTS * CSS_IMPORT_STRIDE)
-g_fontface_url_len: resd 1
-g_fontface_url:     resb 512
+g_ff_count:         resd 1
+g_fstk_count:       resd 1
+g_fstk:             resb (FSTK_MAX * FSTK_STRIDE)   ; font-family values: hash, stack id, len, gen, text
+g_css_sheet_ok:    resd 1                      ; 1 = g_css_sheet_url holds the URL of the sheet being parsed
+g_css_sheet_url:   resb URL_SIZE
+alignb 8
+g_ff_tab:           resb (FF_MAX * FF_STRIDE)   ; per face: hash, family id, bold, url_len, url[240]
+g_ff_rs:            resd FF_MAX                 ; per face: first range in g_ffr_pool
+g_ff_rc:            resd FF_MAX                 ; per face: range count (0 = all code points)
+g_ffr_used:         resd 1
+g_ffr_pool:         resq FFR_POOL
 g_grid_area_cnt:    resd 1
 alignb 8
 g_grid_areas:       resb (64 * 24)      ; (dword node_idx, dword pad, qword ptr, qword len)
@@ -255,6 +271,10 @@ cp_font_weight:     db "font-weight", 0
 cp_font_style:      db "font-style", 0
 cp_font_family:     db "font-family", 0
 cp_text_align:      db "text-align", 0
+cp_direction:       db "direction", 0
+cs_attr_dir:        db "dir", 0
+cv_rtl:             db "rtl", 0
+cv_ltr:             db "ltr", 0
 cp_text_dec:        db "text-decoration", 0
 cp_text_dec_line:   db "text-decoration-line", 0
 cp_text_transform:  db "text-transform", 0
@@ -304,6 +324,7 @@ cp_gap:             db "gap", 0
 cp_col_gap:         db "column-gap", 0
 cp_row_gap:         db "row-gap", 0
 cp_grid_cols:       db "grid-template-columns", 0
+cp_svg_tab:         db 4, "fill", 6, "stroke", 12, "stroke-width", 12, "fill-opacity", 14, "stroke-opacity", 9, "fill-rule"
 cp_grid_template:   db "grid-template", 0
 cp_grid_areas:      db "grid-template-areas", 0
 cp_grid_area:       db "grid-area", 0
@@ -383,6 +404,11 @@ cv_at_container:    db "@container", 0
 cv_at_scope:        db "@scope", 0
 cv_at_import:       db "@import", 0
 cv_at_fontface:     db "@font-face", 0
+cv_ff_family:       db "font-family", 0
+cv_ff_weight:       db "font-weight", 0
+cv_ff_italic:       db "italic", 0
+cv_ff_oblique:      db "oblique", 0
+cv_ff_urange:       db "unicode-range", 0
 cv_at_keyframes:    db "@keyframes", 0
 cv_max_width_c:     db "max-width", 0
 cv_min_width_c:     db "min-width", 0
@@ -845,7 +871,8 @@ named_colors:
 section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
-global css_get_ext, css_get_fontface_url, css_get_import_url, css_set_viewport
+global css_set_sheet_base
+global css_intern_stack, css_get_ext, css_font_face_range, css_font_face_entry, css_font_face_id, css_hash_family, css_get_import_url, css_set_viewport
 
 ; ============================================================================
 ; css_set_viewport(edi=w, esi=h)
@@ -935,36 +962,425 @@ css_get_ext:
     ret
 
 ; ============================================================================
-; css_get_fontface_url(rdi=out_ptr, rsi=out_len) -> eax = length (0 if none)
+; css_hash_family(rdi=ptr, rsi=len) -> eax = FNV-1a hash of the first font family name
+; in a font-family value (quotes and edge spaces skipped, ASCII case folded), 0 if none.
+; Uses only rax, rcx, rdx, rdi, rsi.
 ; ============================================================================
-css_get_fontface_url:
-    mov eax, [rel g_fontface_url_len]
-    test eax, eax
-    jle .none
-    test rdi, rdi
-    jz .ret_len
-    cmp rsi, 2
-    jb .none
+css_hash_family:
+.skip:
+    test rsi, rsi
+    jz .empty
+    movzx eax, byte [rdi]
+    cmp eax, ' '
+    je .adv
+    cmp eax, 9
+    je .adv
+    cmp eax, 10
+    je .adv
+    cmp eax, 13
+    je .adv
+    cmp eax, '"'
+    je .adv
+    cmp eax, "'"
+    je .adv
+    jmp .go
+.adv:
+    inc rdi
     dec rsi
-    mov ecx, eax
-    cmp rcx, rsi
-    jbe .cp
-    mov ecx, esi
-.cp:
-    push rcx
-    push rdi
-    lea rsi, [rel g_fontface_url]
-    mov edx, ecx
-    call mem_copy
-    pop rdi
-    pop rcx
-    mov byte [rdi + rcx], 0
-    mov eax, ecx
-    ret
-.ret_len:
-    ret
-.none:
+    jmp .skip
+.go:
+    mov eax, 0x811C9DC5
+    xor edx, edx                ; pending space flag
+.lp:
+    test rsi, rsi
+    jz .fin
+    movzx ecx, byte [rdi]
+    cmp ecx, ','
+    je .fin
+    cmp ecx, '"'
+    je .fin
+    cmp ecx, "'"
+    je .fin
+    cmp ecx, ';'
+    je .fin
+    cmp ecx, '!'
+    je .fin
+    cmp ecx, ' '
+    je .space
+    cmp ecx, 9
+    je .space
+    cmp ecx, 10
+    je .space
+    cmp ecx, 13
+    je .space
+    test edx, edx
+    jz .fold
+    xor eax, ' '
+    imul eax, eax, 16777619
+    xor edx, edx
+.fold:
+    cmp ecx, 'A'
+    jb .mix
+    cmp ecx, 'Z'
+    ja .mix
+    or ecx, 0x20
+.mix:
+    xor eax, ecx
+    imul eax, eax, 16777619
+    jmp .nx
+.space:
+    mov edx, 1
+.nx:
+    inc rdi
+    dec rsi
+    jmp .lp
+.fin:
+    cmp eax, 0x811C9DC5
+    jne .nz
+.empty:
     xor eax, eax
+    ret
+.nz:
+    test eax, eax
+    jnz .ret
+    mov eax, 1
+.ret:
+    ret
+
+; ============================================================================
+; css_intern_stack(rdi=ptr, rsi=len) -> eax = hash of a font-family value (the whole list, to
+; ';' or '!', ASCII case folded, white space collapsed), 0 if empty. The text is kept in
+; g_fstk so css_font_face_id can resolve the list later. Clobbers rcx, rdx, rdi, rsi.
+; ============================================================================
+css_intern_stack:
+    push r8
+    push r9
+    mov r8, rdi
+.trim:
+    test rsi, rsi
+    jz .empty
+    movzx eax, byte [rdi]
+    cmp eax, ' '
+    je .adv
+    cmp eax, 9
+    je .adv
+    cmp eax, 10
+    je .adv
+    cmp eax, 13
+    jne .go
+.adv:
+    inc rdi
+    dec rsi
+    jmp .trim
+.go:
+    mov r8, rdi                 ; start of the text
+    mov r9, rsi                 ; its length up to the end of the value
+    mov eax, 0x811C9DC5
+    xor edx, edx                ; pending space
+.lp:
+    test rsi, rsi
+    jz .fin
+    movzx ecx, byte [rdi]
+    cmp ecx, ';'
+    je .fin
+    cmp ecx, '!'
+    je .fin
+    inc rdi
+    dec rsi
+    cmp ecx, ' '
+    je .sp
+    cmp ecx, 9
+    je .sp
+    cmp ecx, 10
+    je .sp
+    cmp ecx, 13
+    je .sp
+    test edx, edx
+    jz .fold
+    xor eax, ' '
+    imul eax, eax, 16777619
+    xor edx, edx
+.fold:
+    cmp ecx, 'A'
+    jb .mix
+    cmp ecx, 'Z'
+    ja .mix
+    or ecx, 0x20
+.mix:
+    xor eax, ecx
+    imul eax, eax, 16777619
+    jmp .lp
+.sp:
+    mov edx, 1
+    jmp .lp
+.fin:
+    sub r9, rsi                 ; length of the value
+    cmp eax, 0x811C9DC5
+    je .empty
+    test eax, eax
+    jnz .look
+    mov eax, 1
+.look:
+    mov ecx, [rel g_fstk_count]
+    lea rdx, [rel g_fstk]
+    xor esi, esi
+.f:
+    cmp esi, ecx
+    jae .new
+    cmp [rdx], eax
+    je .out
+    add rdx, FSTK_STRIDE
+    inc esi
+    jmp .f
+.new:
+    cmp ecx, FSTK_MAX
+    jb .add
+    mov dword [rel g_fstk_count], 0     ; table full: start over (lists of earlier elements lose their fonts)
+    xor ecx, ecx
+    lea rdx, [rel g_fstk]
+.add:
+    mov [rdx], eax
+    mov dword [rdx + 4], -1
+    cmp r9, 239
+    jbe .len
+    mov r9d, 239
+.len:
+    mov [rdx + 8], r9d
+    mov dword [rdx + 12], 0
+    lea rdi, [rdx + 16]
+    mov rsi, r8
+    mov rcx, r9
+    push rax
+    rep movsb
+    pop rax
+    inc dword [rel g_fstk_count]
+    jmp .out
+.empty:
+    xor eax, eax
+.out:
+    pop r9
+    pop r8
+    ret
+
+; ============================================================================
+; css_font_face_id(edi=font-family hash from css_intern_stack) -> eax = font stack id (1..15)
+; for the list: its families that are @font-face faces or installed fonts, in list order; 0 if
+; none. The list is resolved once per page (g_ttf_gen changes when the faces are dropped).
+; Preserves all registers except rax.
+; ============================================================================
+css_font_face_id:
+    push rcx
+    push rdx
+    xor eax, eax
+    test edi, edi
+    jz .out
+    mov ecx, [rel g_fstk_count]
+    lea rdx, [rel g_fstk]
+.lp:
+    test ecx, ecx
+    jz .out
+    cmp [rdx], edi
+    je .hit
+    add rdx, FSTK_STRIDE
+    dec ecx
+    jmp .lp
+.hit:
+    mov eax, [rel g_ttf_gen]
+    cmp [rdx + 12], eax
+    jne .resolve
+    mov eax, [rdx + 4]
+    test eax, eax
+    jns .out
+.resolve:
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16                 ; [0] family ids (8 bytes), [8] count; keeps 16-byte alignment
+    mov rbx, rdx
+    mov eax, [rel g_ttf_gen]
+    mov [rbx + 12], eax
+    mov dword [rbx + 4], 0
+    mov qword [rsp], 0
+    mov dword [rsp + 8], 0
+    lea r12, [rbx + 16]         ; cursor
+    mov eax, [rbx + 8]
+    lea r13, [r12 + rax]        ; end
+.fam:
+    cmp dword [rsp + 8], 6
+    jae .fin
+.sk:
+    cmp r12, r13
+    jae .fin
+    movzx eax, byte [r12]
+    cmp eax, ' '
+    je .sk1
+    cmp eax, ','
+    je .sk1
+    cmp eax, 9
+    je .sk1
+    cmp eax, 10
+    je .sk1
+    cmp eax, 13
+    jne .piece
+.sk1:
+    inc r12
+    jmp .sk
+.piece:
+    mov r14, r12                ; start of the name
+    xor ecx, ecx                ; open quote
+.pe:
+    cmp r12, r13
+    jae .pe_done
+    movzx eax, byte [r12]
+    test ecx, ecx
+    jnz .inq
+    cmp eax, ','
+    je .pe_done
+    cmp eax, '"'
+    je .q
+    cmp eax, "'"
+    jne .pe_nx
+.q:
+    mov ecx, eax
+    jmp .pe_nx
+.inq:
+    cmp eax, ecx
+    jne .pe_nx
+    xor ecx, ecx
+.pe_nx:
+    inc r12
+    jmp .pe
+.pe_done:
+    mov r15, r12                ; end of the name: trim spaces, then one pair of quotes
+.te:
+    cmp r15, r14
+    jbe .fam
+    movzx eax, byte [r15 - 1]
+    cmp eax, ' '
+    je .te1
+    cmp eax, 9
+    je .te1
+    cmp eax, 10
+    je .te1
+    cmp eax, 13
+    jne .te_done
+.te1:
+    dec r15
+    jmp .te
+.te_done:
+    mov rax, r15
+    sub rax, r14
+    cmp rax, 2
+    jb .named
+    movzx ecx, byte [r14]
+    cmp ecx, '"'
+    je .uq
+    cmp ecx, "'"
+    jne .named
+.uq:
+    cmp cl, [r15 - 1]
+    jne .named
+    inc r14
+    dec r15
+.named:
+    mov rdi, r14
+    mov rsi, r15
+    sub rsi, r14
+    jz .fam
+    call css_hash_family
+    mov ecx, [rel g_ff_count]
+    lea rdx, [rel g_ff_tab]
+.wf:
+    test ecx, ecx
+    jz .sys
+    cmp [rdx], eax
+    je .wf_hit
+    add rdx, FF_STRIDE
+    dec ecx
+    jmp .wf
+.wf_hit:
+    mov eax, [rdx + 4]
+    xor edx, edx
+    jmp .add
+.sys:
+    mov rdi, r14
+    mov rsi, r15
+    sub rsi, r14
+    call ttf_sys_family
+.add:
+    test eax, eax
+    jz .gen
+    mov ecx, [rsp + 8]
+    mov [rsp + rcx], al
+    inc dword [rsp + 8]
+.gen:
+    test edx, edx
+    jz .fam                     ; a generic family keyword ends the list
+.fin:
+    mov rdi, rsp
+    mov esi, [rsp + 8]
+    test esi, esi
+    jz .store
+    call ttf_stack_add
+    mov [rbx + 4], eax
+.store:
+    mov eax, [rbx + 4]
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+.out:
+    pop rdx
+    pop rcx
+    ret
+
+; ============================================================================
+; css_font_face_entry(edi=index) -> rax = entry (hash, family id, bold, url_len dwords, then
+; url bytes at +16), 0 if none. Clobbers rdx.
+; ============================================================================
+css_font_face_entry:
+    xor eax, eax
+    cmp edi, [rel g_ff_count]
+    jae .r
+    mov eax, edi
+    shl eax, 8
+    lea rdx, [rel g_ff_tab]
+    add rax, rdx
+.r:
+    ret
+
+; ============================================================================
+; css_font_face_range(edi=index) -> rax = first (lo, hi) dword pair of the unicode-range of
+; the face, edx = pair count (0 = the face serves all code points). Clobbers rcx.
+; ============================================================================
+css_font_face_range:
+    xor eax, eax
+    xor edx, edx
+    cmp edi, [rel g_ff_count]
+    jae .r
+    lea rcx, [rel g_ff_rc]
+    mov edx, [rcx + rdi * 4]
+    lea rcx, [rel g_ff_rs]
+    mov eax, [rcx + rdi * 4]
+    lea rcx, [rel g_ffr_pool]
+    lea rax, [rcx + rax * 8]
+.r:
     ret
 
 ; ============================================================================
@@ -4512,6 +4928,282 @@ css_parse_length:
 ; ============================================================================
 ; Internal: css_parse_dim_px(rdi=ptr, rsi=len) -> eax = px (clamped 0..4096)
 ; ============================================================================
+; ----------------------------------------------------------------------------
+; pgt_val(rdi=text, rsi=len) -> eax = track value, 0 = unsupported
+;   "<n>fr" -> -(n * 100) (0.01fr steps), a length -> px (1..4096)
+; ----------------------------------------------------------------------------
+pgt_val:
+    test rsi, rsi
+    jz .pv_bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    jbe .pv_start
+    cmp byte [rdi], '.'
+    jne .pv_bad
+.pv_start:
+    cmp byte [rdi + rsi - 1], '%'
+    je .pv_bad
+    cmp rsi, 3
+    jb .pv_px
+    movzx eax, byte [rdi + rsi - 2]
+    or al, 0x20
+    cmp al, 'f'
+    jne .pv_px
+    movzx eax, byte [rdi + rsi - 1]
+    or al, 0x20
+    cmp al, 'r'
+    jne .pv_px
+    lea r10, [rsi - 2]          ; number length
+    xor eax, eax
+    xor ecx, ecx
+.pv_ip:
+    cmp rcx, r10
+    jae .pv_ipd
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_ipd
+    imul eax, eax, 10
+    add eax, edx
+    inc rcx
+    jmp .pv_ip
+.pv_ipd:
+    imul eax, eax, 100
+    cmp rcx, r10
+    jae .pv_wdone
+    cmp byte [rdi + rcx], '.'
+    jne .pv_wdone
+    inc rcx
+    mov r9d, 10
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    imul edx, r9d
+    add eax, edx
+    mov r9d, 1                  ; first decimal digit x10, second x1
+    inc rcx
+    cmp rcx, r10
+    jae .pv_wdone
+    movzx edx, byte [rdi + rcx]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pv_wdone
+    add eax, edx
+.pv_wdone:
+    test eax, eax
+    jle .pv_bad
+    cmp eax, 10000
+    jle .pv_wneg
+    mov eax, 10000
+.pv_wneg:
+    neg eax
+    ret
+.pv_px:
+    sub rsp, 8
+    call css_parse_dim_px
+    add rsp, 8
+    cmp eax, 1
+    jl .pv_bad
+    cmp eax, 4096
+    jg .pv_bad
+    ret
+.pv_bad:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; css_parse_grid_tracks(rdi=text, rsi=len, rdx=CssExt*)
+; Fills CE_GRID_TRACKS when every track is "<n>fr", a length, or minmax(a, <n>fr|length),
+; there are at most 8 tracks, one of them is flexible, and the sizes are not all 1fr.
+; Anything else leaves the count 0 (equal columns, as before). Preserves all registers.
+; ----------------------------------------------------------------------------
+css_parse_grid_tracks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rbp, rsp
+    sub rsp, 48
+    test rdx, rdx
+    jz .pg_ret
+    mov dword [rdx + CE_GRID_TRACKS], 0
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor ebx, ebx                ; track count
+    xor r15d, r15d              ; text index
+.pg_skip:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ' '
+    ja .pg_tok
+    inc r15
+    jmp .pg_skip
+.pg_tok:
+    cmp byte [r12 + r15], '['
+    jne .pg_scan
+.pg_name:
+    cmp r15, r13
+    jae .pg_done
+    cmp byte [r12 + r15], ']'
+    je .pg_name_end
+    inc r15
+    jmp .pg_name
+.pg_name_end:
+    inc r15
+    jmp .pg_skip
+.pg_scan:
+    mov rcx, r15                ; token start
+    xor edx, edx                ; paren depth
+.pg_sc:
+    cmp r15, r13
+    jae .pg_have
+    movzx eax, byte [r12 + r15]
+    cmp al, '('
+    jne .pg_sc_cp
+    inc edx
+    jmp .pg_sc_n
+.pg_sc_cp:
+    cmp al, ')'
+    jne .pg_sc_ws
+    test edx, edx
+    jz .pg_sc_n
+    dec edx
+    jmp .pg_sc_n
+.pg_sc_ws:
+    test edx, edx
+    jnz .pg_sc_n
+    cmp al, ' '
+    jbe .pg_have
+.pg_sc_n:
+    inc r15
+    jmp .pg_sc
+.pg_have:
+    cmp ebx, 8
+    jae .pg_fail
+    lea rdi, [r12 + rcx]        ; token ptr
+    mov rsi, r15
+    sub rsi, rcx                ; token len
+    cmp rsi, 8
+    jb .pg_plain
+    push rdi
+    push rsi
+    lea rsi, [rel cv_minmax_lp]
+    mov edx, 7
+    call str_casecmp
+    pop rsi
+    pop rdi
+    test rax, rax
+    jnz .pg_plain
+    cmp byte [rdi + rsi - 1], ')'
+    jne .pg_fail
+    ; arg2 = text after the first ',' up to the closing ')'
+    xor ecx, ecx
+.pg_comma:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ','
+    je .pg_arg2
+    inc rcx
+    jmp .pg_comma
+.pg_arg2:
+    inc rcx
+.pg_a2sp:
+    cmp rcx, rsi
+    jae .pg_fail
+    cmp byte [rdi + rcx], ' '
+    ja .pg_a2go
+    inc rcx
+    jmp .pg_a2sp
+.pg_a2go:
+    add rdi, rcx
+    sub rsi, rcx
+    dec rsi                     ; drop ')'
+.pg_a2tr:
+    test rsi, rsi
+    jz .pg_fail
+    cmp byte [rdi + rsi - 1], ' '
+    ja .pg_plain
+    dec rsi
+    jmp .pg_a2tr
+.pg_plain:
+    call pgt_val
+    test eax, eax
+    jz .pg_fail
+    mov [rsp + rbx * 4], eax
+    inc ebx
+    jmp .pg_skip
+.pg_done:
+    test ebx, ebx
+    jz .pg_ret
+    xor ecx, ecx                ; i
+    xor esi, esi                ; has_fr
+    xor edi, edi                ; interesting (a fixed track or weight != 1fr)
+.pg_chk:
+    cmp ecx, ebx
+    jge .pg_chk_done
+    mov eax, [rsp + rcx * 4]
+    test eax, eax
+    jg .pg_fixed
+    mov esi, 1
+    cmp eax, -100
+    je .pg_chk_n
+.pg_fixed:
+    mov edi, 1
+.pg_chk_n:
+    inc ecx
+    jmp .pg_chk
+.pg_chk_done:
+    test esi, esi
+    jz .pg_ret
+    test edi, edi
+    jz .pg_ret
+    xor ecx, ecx
+.pg_copy:
+    cmp ecx, ebx
+    jge .pg_copy_done
+    mov eax, [rsp + rcx * 4]
+    mov [r14 + CE_GRID_TRACKS + 4 + rcx * 4], eax
+    inc ecx
+    jmp .pg_copy
+.pg_copy_done:
+    mov [r14 + CE_GRID_TRACKS], ebx
+    jmp .pg_ret
+.pg_fail:
+    mov dword [r14 + CE_GRID_TRACKS], 0
+.pg_ret:
+    mov rsp, rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+
 css_parse_dim_px:
     call css_parse_signed_length
     test rax, rax
@@ -6280,6 +6972,134 @@ _css_check_serif_family:
     ret
 
 ; ============================================================================
+; _css_font_fam_start(rdi=value ptr, rsi=value len) -> rax = offset of the font-family list in
+; a font shorthand value, that is, the text after font-size[/line-height]. Returns len when
+; no font-size is found. Only a number or a calc/clamp/min/max token counts as the size; a
+; token of exactly three characters like 400 or 700 is a weight. Clobbers rcx, rdx, r8.
+; ============================================================================
+_css_font_fam_start:
+    xor eax, eax
+.tok:
+    cmp rax, rsi
+    jae .none
+    cmp byte [rdi + rax], ' '
+    ja .tstart
+    inc rax
+    jmp .tok
+.tstart:
+    mov r8, rax                 ; token start
+    xor ecx, ecx                ; paren depth
+.te:
+    cmp rax, rsi
+    jae .tend
+    movzx edx, byte [rdi + rax]
+    cmp dl, '('
+    jne .te_rp
+    inc ecx
+    jmp .te_i
+.te_rp:
+    cmp dl, ')'
+    jne .te_sp
+    test ecx, ecx
+    jz .te_i
+    dec ecx
+    jmp .te_i
+.te_sp:
+    test ecx, ecx
+    jnz .te_i
+    cmp dl, ' '
+    jbe .tend
+.te_i:
+    inc rax
+    jmp .te
+.tend:                          ; token is [r8, rax)
+    movzx edx, byte [rdi + r8]
+    cmp dl, '.'
+    je .num
+    cmp dl, '0'
+    jb .func
+    cmp dl, '9'
+    ja .func
+.num:
+    mov rcx, rax
+    sub rcx, r8
+    cmp rcx, 3
+    jne .size
+    cmp dl, '1'
+    jb .size
+    cmp byte [rdi + r8 + 1], '0'
+    jne .size
+    cmp byte [rdi + r8 + 2], '0'
+    jne .size
+    jmp .tok                    ; weight 100..900
+.func:
+    or dl, 0x20
+    cmp dl, 'c'
+    je .has_paren
+    cmp dl, 'm'
+    jne .tok
+.has_paren:
+    mov rcx, r8
+.hp:
+    cmp rcx, rax
+    jae .tok
+    cmp byte [rdi + rcx], '('
+    je .size
+    inc rcx
+    jmp .hp
+.size:
+    cmp byte [rdi + rax - 1], '/'
+    je .lh                      ; "26px/ 1.2": the line-height is the next token
+    mov rcx, rax
+.sl_ws:
+    cmp rcx, rsi
+    jae .ret
+    cmp byte [rdi + rcx], ' '
+    ja .sl_chk
+    inc rcx
+    jmp .sl_ws
+.sl_chk:
+    cmp byte [rdi + rcx], '/'
+    jne .ret
+    lea rax, [rcx + 1]
+.lh:
+    cmp rax, rsi
+    jae .ret
+    cmp byte [rdi + rax], ' '
+    ja .lh_t
+    inc rax
+    jmp .lh
+.lh_t:
+    xor ecx, ecx
+.lh_e:
+    cmp rax, rsi
+    jae .ret
+    movzx edx, byte [rdi + rax]
+    cmp dl, '('
+    jne .lh_rp
+    inc ecx
+    jmp .lh_i
+.lh_rp:
+    cmp dl, ')'
+    jne .lh_sp
+    test ecx, ecx
+    jz .lh_i
+    dec ecx
+    jmp .lh_i
+.lh_sp:
+    test ecx, ecx
+    jnz .lh_i
+    cmp dl, ' '
+    jbe .ret
+.lh_i:
+    inc rax
+    jmp .lh_e
+.none:
+    mov rax, rsi
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: css_parse_font_shorthand(rdi=node, rsi=ext, rdx=val, rcx=len)
 ; ============================================================================
 css_parse_font_shorthand:
@@ -6322,9 +7142,23 @@ css_parse_font_shorthand:
     and eax, CEPM_SERIF
     and dword [r15 + CE_POS_MASK], ~CEPM_SERIF
     or [r15 + CE_POS_MASK], eax
+    mov eax, [rdx + CE_FONT_HASH]
+    mov [r15 + CE_FONT_HASH], eax
     jmp .done
 
 .chk_mono:
+    ; The family list sets the web font (see css_hash_family), as the font-family property does.
+    test r15, r15
+    jz .chk_mono2
+    mov rdi, r12
+    mov rsi, r13
+    call _css_font_fam_start
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    sub rsi, rax
+    call css_intern_stack
+    mov [r15 + CE_FONT_HASH], eax
+.chk_mono2:
     mov rdi, r12
     mov rsi, r13
     call _css_check_mono_family
@@ -7032,6 +7866,13 @@ css_parse_inline_prop:
     jnz .do_text_align
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_direction]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_direction
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_text_dec]
     mov ecx, 15
     call str_eq_ci
@@ -7610,7 +8451,51 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_clear
-    jmp .done
+    jmp .svg_paint
+
+; SVG paint properties from style rules: kept as short strings for the SVG renderer.
+.svg_paint:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    cmp r15, 23
+    ja .done
+    lea r9, [rel cp_svg_tab]
+    xor r10d, r10d
+.sp_loop:
+    cmp r10d, 6
+    jae .done
+    movzx ecx, byte [r9]
+    cmp rcx, r13
+    jne .sp_next
+    push r9
+    push r10
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [r9 + 1]
+    call str_eq_ci
+    pop r10
+    pop r9
+    test eax, eax
+    jnz .sp_store
+.sp_next:
+    movzx ecx, byte [r9]
+    lea r9, [r9 + rcx + 1]
+    inc r10d
+    jmp .sp_loop
+.sp_store:
+    mov r8, [rel g_css_cur_ext]
+    imul r10d, r10d, 24
+    lea r8, [r8 + r10 + CE_SVG_PROPS]
+    mov [r8], r15b
+    xor ecx, ecx
+.sp_cp:
+    cmp rcx, r15
+    jae .done
+    mov al, [r14 + rcx]
+    mov [r8 + rcx + 1], al
+    inc rcx
+    jmp .sp_cp
 
 ; ---- Property Handlers ----
 .do_color:
@@ -8399,6 +9284,15 @@ css_parse_inline_prop:
 
 .do_font_family:
     mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .ff_hash_done
+    mov rdi, r14
+    mov rsi, r15
+    call css_intern_stack
+    mov r8, [rel g_css_cur_ext]
+    mov [r8 + CE_FONT_HASH], eax
+.ff_hash_done:
+    mov r8, [rel g_css_cur_ext]
     mov rdi, r14
     mov rsi, r15
     push r8
@@ -8447,7 +9341,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_r
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .done
 .ta_r:
     mov rdi, r14
@@ -8457,7 +9352,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_l
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
     jmp .done
 .ta_l:
     mov rdi, r14
@@ -8466,8 +9362,52 @@ css_parse_inline_prop:
     mov ecx, 4
     call str_eq_ci
     test eax, eax
+    jz .ta_s
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+    jmp .done
+.ta_s:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_start]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .ta_e
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_START
+    jmp .done
+.ta_e:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_end]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
     jz .done
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_END
+    jmp .done
+
+.do_direction:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_ltr
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .done
+.dir_ltr:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .done
+    and byte [rbx + NODE_STYLE_ALIGN], 0x7F
     jmp .done
 
 .do_text_dec:
@@ -9915,6 +10855,7 @@ css_parse_inline_prop:
     test r8, r8
     jz .gc_chk_rep
     mov dword [r8 + CE_GRID_COL0_PX], 0
+    mov dword [r8 + CE_GRID_TRACKS], 0
 .gc_chk_rep:
     cmp r15, 8
     jb .gc_tokens
@@ -10082,6 +11023,16 @@ css_parse_inline_prop:
     inc rcx
     jmp .gc_loop
 .gc_chk_col0:
+    push rax
+    push rsi
+    push rdi
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rel g_css_cur_ext]
+    call css_parse_grid_tracks
+    pop rdi
+    pop rsi
+    pop rax
     cmp rax, 2
     jb .gc_store
     test rsi, rsi
@@ -12634,6 +13585,16 @@ css_extract_content:
 ; Supports multi-rule merging, content: none clearing, position: absolute offsets,
 ; inline-block rotated border separators, and styled empty content: "" boxes!
 ; ============================================================================
+; Frame of css_apply_pseudo_decls: a temporary node + extras, then the saved values. Derived from
+; CE_SIZE so that growing CssExt cannot overlap the slots.
+%define PSD_HOST        (NODE_SIZE + CE_SIZE)
+%define PSD_PSEUDO      (PSD_HOST + 8)
+%define PSD_DECL_PTR    (PSD_HOST + 16)
+%define PSD_DECL_LEN    (PSD_HOST + 24)
+%define PSD_SAVED_EXT   (PSD_HOST + 32)
+%define PSD_CONTENT     (PSD_HOST + 40)
+%define PSD_FRAME       (PSD_HOST + 56)
+
 css_apply_pseudo_decls:
     push rbp
     mov rbp, rsp
@@ -12642,13 +13603,11 @@ css_apply_pseudo_decls:
     push r13
     push r14
     push r15
-    sub rsp, 552                ; [rsp+0..127]=tmp_node(128), [rsp+128..495]=tmp_ext(368),
-                                ; [rsp+496]=host_ext, [rsp+504]=pseudo, [rsp+512]=decl_ptr,
-                                ; [rsp+520]=decl_len, [rsp+528]=saved_cur_ext, [rsp+536]=content_res
-    mov [rsp + 496], rsi
-    mov [rsp + 504], edx
-    mov [rsp + 512], rcx
-    mov [rsp + 520], r8
+    sub rsp, PSD_FRAME          ; [rsp+0..127]=tmp_node, [rsp+128 .. PSD_HOST)=tmp_ext(CE_SIZE), then the PSD_* slots
+    mov [rsp + PSD_HOST], rsi
+    mov [rsp + PSD_PSEUDO], edx
+    mov [rsp + PSD_DECL_PTR], rcx
+    mov [rsp + PSD_DECL_LEN], r8
     mov r12, rdi
     mov r13, rsi
     test r13, r13
@@ -12663,15 +13622,15 @@ css_apply_pseudo_decls:
     lea rdx, [r13 + CE_AFTER_PTR]
     lea rcx, [r13 + CE_AFTER_LEN]
 .ex_go:
-    mov rdi, [rsp + 512]
-    mov rsi, [rsp + 520]
+    mov rdi, [rsp + PSD_DECL_PTR]
+    mov rsi, [rsp + PSD_DECL_LEN]
     call css_extract_content
-    mov [rsp + 536], eax
+    mov [rsp + PSD_CONTENT], eax
     cmp eax, 2
     jne .chk_has_cnt
 
     ; content: none / normal -> completely clear this pseudo-element!
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .clr_aft
     mov qword [r13 + CE_BEFORE_PTR], 0
     mov dword [r13 + CE_BEFORE_LEN], 0
@@ -12694,7 +13653,7 @@ css_apply_pseudo_decls:
     jmp .done
 
 .chk_has_cnt:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .chc_aft
     lea r15, [r13 + CE_BEF_FLAGS]
     jmp .chc_chk
@@ -12703,12 +13662,12 @@ css_apply_pseudo_decls:
 .chc_chk:
     ; Always apply & merge pseudo declarations even if content: "" arrives in a later rule!
     ; (e.g. Rule 1 sets display: inline-block; Rule 2 sets content: ""; border-right: ...!)
-    cmp dword [rsp + 536], 1
+    cmp dword [rsp + PSD_CONTENT], 1
     jne .run_decls
     or dword [r15], CEPF_HAS_CONTENT
 
 .run_decls:
-    ; Zero tmp_node (128) + tmp_ext (368) = 496 bytes (safely below [rsp+496]!)
+    ; Zero tmp_node (128) + tmp_ext (CE_SIZE) = PSD_HOST bytes (the slots above are not touched)
     mov rdi, rsp
     mov esi, NODE_SIZE + CE_SIZE
     call mem_zero
@@ -12719,17 +13678,17 @@ css_apply_pseudo_decls:
     mov byte [rsp + NODE_STYLE_DISPLAY], 0xFF   ; sentinel: display not set by this rule
 
     mov rax, [rel g_css_cur_ext]
-    mov [rsp + 528], rax
+    mov [rsp + PSD_SAVED_EXT], rax
     lea rax, [rsp + NODE_SIZE]
     mov [rel g_css_cur_ext], rax
 
     mov rdi, rsp
-    mov rsi, [rsp + 512]
-    mov rdx, [rsp + 520]
+    mov rsi, [rsp + PSD_DECL_PTR]
+    mov rdx, [rsp + PSD_DECL_LEN]
     mov ecx, 2
     call css_apply_decls_mode
 
-    mov rax, [rsp + 528]
+    mov rax, [rsp + PSD_SAVED_EXT]
     mov [rel g_css_cur_ext], rax
 
     lea r14, [rsp + NODE_SIZE]
@@ -12752,7 +13711,7 @@ css_apply_pseudo_decls:
     jmp .ps_zero
 
 .ps_merge:
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .dst_aft
     lea r15, [r13 + CE_BEF_BT_W]
     lea rbx, [r13 + CE_BEF_FLAGS]
@@ -12873,7 +13832,7 @@ css_apply_pseudo_decls:
     or eax, [r15 + 12]
     or eax, [r15 + 32]
     jz .done
-    cmp dword [rsp + 504], 1
+    cmp dword [rsp + PSD_PSEUDO], 1
     jne .mk_aft
     or dword [r13 + CE_POS_MASK], CEPM_BEF_BOX
     jmp .done
@@ -12881,7 +13840,7 @@ css_apply_pseudo_decls:
     or dword [r13 + CE_POS_MASK], CEPM_AFT_BOX
 
 .done:
-    add rsp, 552
+    add rsp, PSD_FRAME
     pop r15
     pop r14
     pop r13
@@ -13833,14 +14792,110 @@ css_eval_supports:
 
 ; ============================================================================
 ; Internal: css_parse_fontface_body(rdi=body_ptr, rsi=body_len)
+; Records one face (family hash, bold flag, first url) in g_ff_tab; up to FF_MAX faces.
+; Faces without font-family, and italic or oblique faces, are skipped.
 ; ============================================================================
 css_parse_fontface_body:
     push rbx
     push r12
     push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; [8] url len, [16] first range (-1: none held), [24] range count
+    mov qword [rsp + 16], -1
     mov r12, rdi
     mov r13, rsi
-    xor rbx, rbx
+    cmp dword [rel g_ff_count], FF_MAX
+    jae .done
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_italic]
+    mov ecx, 6
+    call str_find_substr_ci
+    test rax, rax
+    jns .done
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_oblique]
+    mov ecx, 7
+    call str_find_substr_ci
+    test rax, rax
+    jns .done
+    ; family hash
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_family]
+    mov ecx, 11
+    call str_find_substr_ci
+    test rax, rax
+    js .done
+    lea rbx, [rax + 11]
+.fam_colon:
+    cmp rbx, r13
+    jae .done
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .fam_colon
+    lea rdi, [r12 + rbx]
+    mov rsi, r13
+    sub rsi, rbx
+    call css_hash_family
+    test eax, eax
+    jz .done
+    mov r14d, eax
+    ; weight: 600..900 or "bold" -> bold
+    xor r15d, r15d
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cv_ff_weight]
+    mov ecx, 11
+    call str_find_substr_ci
+    test rax, rax
+    js .url
+    lea rbx, [rax + 11]
+.w_colon:
+    cmp rbx, r13
+    jae .url
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .w_colon
+.w_ws:
+    cmp rbx, r13
+    jae .url
+    mov al, [r12 + rbx]
+    cmp al, ' '
+    je .w_adv
+    cmp al, 9
+    je .w_adv
+    cmp al, 10
+    je .w_adv
+    cmp al, 13
+    je .w_adv
+    or al, 0x20
+    cmp al, 'b'
+    je .w_bold
+    cmp al, '6'
+    jb .url
+    cmp al, '9'
+    ja .url
+.w_bold:
+    mov r15d, 1
+    jmp .url
+.w_adv:
+    inc rbx
+    jmp .w_ws
+.url:
+    mov eax, [rel g_ffr_used]
+    mov [rsp + 16], rax
+    mov rdi, r12
+    mov rsi, r13
+    call _css_parse_urange
+    test eax, eax
+    js .done                    ; unicode-range present but unusable: skip the face
+    mov [rsp + 24], rax
+    xor ebx, ebx
 .scan:
     lea rax, [rbx + 4]
     cmp rax, r13
@@ -13855,7 +14910,7 @@ css_parse_fontface_body:
     jmp .scan
 .found_url:
     add rbx, 4
-    mov r8, rbx
+    mov [rsp], rbx
 .find_rp:
     cmp rbx, r13
     jae .done
@@ -13864,6 +14919,7 @@ css_parse_fontface_body:
     inc rbx
     jmp .find_rp
 .got_rp:
+    mov r8, [rsp]
     lea rdi, [r12 + r8]
     mov rsi, rbx
     sub rsi, r8
@@ -13885,20 +14941,268 @@ css_parse_fontface_body:
 .store:
     test r9, r9
     jz .done
-    cmp r9, 511
+    cmp r9, 239
     jbe .len_ok
-    mov r9, 511
+    mov r9, 239
 .len_ok:
-    lea rdi, [rel g_fontface_url]
+    mov [rsp + 8], r9
+    mov ecx, [rel g_ff_count]
+    mov eax, ecx
+    shl eax, 8
+    lea rbx, [rel g_ff_tab]
+    add rbx, rax                ; new entry
+    ; family id: that of an earlier face with the same hash, else max id + 1
+    xor esi, esi                ; max id
+    xor eax, eax                ; found id
+    lea rdx, [rel g_ff_tab]
+    test ecx, ecx
+    jz .id_done
+.id_lp:
+    mov edi, [rdx + 4]
+    cmp edi, esi
+    jbe .id_nomax
+    mov esi, edi
+.id_nomax:
+    cmp [rdx], r14d
+    jne .id_next
+    test eax, eax
+    jnz .id_next
+    mov eax, edi
+.id_next:
+    add rdx, FF_STRIDE
+    dec ecx
+    jnz .id_lp
+.id_done:
+    test eax, eax
+    jnz .have_id
+    lea eax, [rsi + 1]
+    cmp eax, 15                 ; family id lives in a 4-bit style field
+    ja .rollback
+.have_id:
+    mov [rbx], r14d
+    mov [rbx + 4], eax
+    mov [rbx + 8], r15d
+    cmp dword [rel g_css_sheet_ok], 0
+    je .copy_rel
+    ; The face comes from an external sheet: store the URL resolved against the sheet.
+    lea rdi, [rel g_css_sheet_url]
     mov rsi, r8
-    mov rdx, r9
-    push r9
+    mov rdx, [rsp + 8]
+    lea rcx, [rbx + 16]
+    mov r8d, 240
+    call url_resolve
+    test rax, rax
+    jle .rollback
+    cmp rax, 239
+    ja .rollback
+    jmp .set_len
+.copy_rel:
+    mov rax, [rsp + 8]
+    lea rdi, [rbx + 16]
+    mov rsi, r8
+    mov rdx, rax
     call mem_copy
-    pop r9
-    lea rax, [rel g_fontface_url]
-    mov byte [rax + r9], 0
-    mov [rel g_fontface_url_len], r9d
+    mov rax, [rsp + 8]
+.set_len:
+    mov [rbx + 12], eax
+    mov byte [rbx + 16 + rax], 0
+    ; skip a face that is already in the table (same family, weight and URL)
+    mov r9d, [rel g_ff_count]
+    lea r10, [rel g_ff_tab]
+.dup_lp:
+    test r9d, r9d
+    jz .dup_done
+    cmp [r10], r14d
+    jne .dup_next
+    cmp [r10 + 8], r15d
+    jne .dup_next
+    cmp [r10 + 12], eax
+    jne .dup_next
+    lea rsi, [r10 + 16]
+    lea rdi, [rbx + 16]
+    mov ecx, eax
+    repe cmpsb
+    jne .dup_next
+    ; same URL: it is a duplicate only if the unicode-range is the same too
+    mov r11, r10
+    lea rcx, [rel g_ff_tab]
+    sub r11, rcx
+    shr r11, 8                  ; index of the earlier face
+    lea rcx, [rel g_ff_rc]
+    mov edx, [rcx + r11 * 4]
+    cmp rdx, [rsp + 24]
+    jne .dup_next
+    lea rcx, [rel g_ff_rs]
+    mov esi, [rcx + r11 * 4]
+    lea rcx, [rel g_ffr_pool]
+    lea rsi, [rcx + rsi * 8]
+    mov rdi, [rsp + 16]
+    lea rdi, [rcx + rdi * 8]
+    lea ecx, [rdx * 2]
+    repe cmpsd
+    je .rollback
+.dup_next:
+    add r10, FF_STRIDE
+    dec r9d
+    jmp .dup_lp
+.dup_done:
+    mov ecx, [rel g_ff_count]
+    lea rdx, [rel g_ff_rs]
+    mov rax, [rsp + 16]
+    mov [rdx + rcx * 4], eax
+    lea rdx, [rel g_ff_rc]
+    mov rax, [rsp + 24]
+    mov [rdx + rcx * 4], eax
+    inc dword [rel g_ff_count]
+    mov qword [rsp + 16], -1    ; the face keeps its ranges
+.rollback:
 .done:
+    mov rax, [rsp + 16]         ; a dropped face gives its ranges back
+    cmp rax, -1
+    je .out
+    mov [rel g_ffr_used], eax
+.out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _css_parse_urange(rdi=body_ptr, rsi=body_len) -> eax = number of (lo, hi) pairs
+; appended to g_ffr_pool, 0 when the body has no unicode-range, -1 when it has one that gives
+; no usable range. Handles U+X, U+X-Y, U+XX?? and comma lists.
+; ============================================================================
+_css_parse_urange:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    xor r14d, r14d
+    lea rdx, [rel cv_ff_urange]
+    mov ecx, 13
+    call str_find_substr_ci
+    test rax, rax
+    js .none
+    lea rbx, [rax + 13]
+.colon:
+    cmp rbx, r13
+    jae .bad
+    mov al, [r12 + rbx]
+    inc rbx
+    cmp al, ':'
+    jne .colon
+.tok:
+    cmp rbx, r13
+    jae .end
+    movzx eax, byte [r12 + rbx]
+    cmp al, ';'
+    je .end
+    cmp al, '}'
+    je .end
+    or al, 0x20
+    cmp al, 'u'
+    jne .skip1
+    lea rax, [rbx + 1]
+    cmp rax, r13
+    jae .end
+    cmp byte [r12 + rax], '+'
+    jne .skip1
+    add rbx, 2
+    xor ecx, ecx                ; lo
+    xor r9d, r9d                ; wildcard mask
+    xor edx, edx                ; digit count
+.d1:
+    cmp rbx, r13
+    jae .d1done
+    mov al, [r12 + rbx]
+    cmp al, '?'
+    je .wild
+    test r9d, r9d
+    jnz .d1done                 ; no digit after a wildcard
+    call hex_nibble
+    test eax, eax
+    js .d1done
+    shl ecx, 4
+    or ecx, eax
+    jmp .dig_ok
+.wild:
+    shl ecx, 4
+    shl r9d, 4
+    or r9d, 15
+.dig_ok:
+    inc edx
+    inc rbx
+    jmp .d1
+.d1done:
+    test edx, edx
+    jz .tok
+    cmp edx, 6
+    ja .tok
+    mov esi, ecx
+    or esi, r9d                 ; hi of a wildcard range
+    test r9d, r9d
+    jnz .store
+    cmp rbx, r13
+    jae .store
+    cmp byte [r12 + rbx], '-'
+    jne .store
+    inc rbx
+    xor esi, esi
+    xor edx, edx
+.h2:
+    cmp rbx, r13
+    jae .h2done
+    mov al, [r12 + rbx]
+    call hex_nibble
+    test eax, eax
+    js .h2done
+    shl esi, 4
+    or esi, eax
+    inc edx
+    inc rbx
+    jmp .h2
+.h2done:
+    test edx, edx
+    jz .tok
+    cmp edx, 6
+    ja .tok
+.store:
+    cmp esi, 0x10FFFF
+    ja .tok
+    cmp ecx, esi
+    ja .tok
+    mov eax, [rel g_ffr_used]
+    cmp eax, FFR_POOL
+    jae .tok
+    lea rdi, [rel g_ffr_pool]
+    mov [rdi + rax * 8], ecx
+    mov [rdi + rax * 8 + 4], esi
+    inc eax
+    mov [rel g_ffr_used], eax
+    inc r14d
+    jmp .tok
+.skip1:
+    inc rbx
+    jmp .tok
+.end:
+    test r14d, r14d
+    jz .bad
+    mov eax, r14d
+    jmp .out
+.none:
+    xor eax, eax
+    jmp .out
+.bad:
+    mov eax, -1
+.out:
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbx
@@ -18700,7 +20004,8 @@ css_apply_ua_defaults:
     jmp .done
 
 .ua_table:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_START
     jmp .chk_hidden_attr
 
 .ua_none:
@@ -18925,7 +20230,8 @@ css_apply_ua_defaults:
     jmp .chk_hidden_attr
 
 .ua_center:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .chk_hidden_attr
 
 .ua_list:
@@ -19124,7 +20430,7 @@ css_style_subtree:
     mov byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
     mov byte [r14 + NODE_STYLE_WEIGHT], 0
     mov byte [r14 + NODE_STYLE_ITALIC], 0
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_LEFT
+    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_START
     mov byte [r14 + NODE_STYLE_SCALE], 1
     mov byte [r14 + NODE_STYLE_FLAGS], 0
     mov byte [r14 + NODE_STYLE_FLEX_DIR], 0
@@ -19204,6 +20510,8 @@ css_style_subtree:
     mov [r8 + CE_LETTER_SP], ecx
     mov ecx, [rax + CE_FONT_WEIGHT]
     mov [r8 + CE_FONT_WEIGHT], ecx
+    mov ecx, [rax + CE_FONT_HASH]
+    mov [r8 + CE_FONT_HASH], ecx
     mov ecx, [rax + CE_TEXT_DEC]
     and ecx, 0x38               ; text-transform bits
     or [r8 + CE_TEXT_DEC], ecx
@@ -19253,6 +20561,38 @@ css_style_subtree:
     ; NODE_ELEMENT
     cmp qword [rsp + 16], 1
     je .force_hidden
+
+    ; The dir attribute sets the base direction before author CSS runs, so CSS direction wins
+    sub rsp, 16
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel cs_attr_dir]
+    mov ecx, 3
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .dir_attr_done
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_ltr
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .dir_attr_done
+.dir_attr_ltr:
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_done
+    and byte [r14 + NODE_STYLE_ALIGN], 0x7F
+.dir_attr_done:
+    add rsp, 16
 
     ; 2. Apply HTML5 UA defaults (includes [hidden], <template>, <dialog>, <code>/<pre> SFLAG_MONO)
     mov rdi, rbx
@@ -19512,7 +20852,8 @@ css_style_subtree:
     call str_eq_ci
     test eax, eax
     jz .after_leg_attrs
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
 .after_leg_attrs:
     add rsp, 16
 
@@ -19793,6 +21134,29 @@ css_style_subtree:
     ret
 
 ; ============================================================================
+; css_set_sheet_base(rdi=NUL-terminated absolute URL of the stylesheet that is parsed next,
+;                    or 0 for none). @font-face URLs of that sheet are resolved against it.
+; ============================================================================
+css_set_sheet_base:
+    mov dword [rel g_css_sheet_ok], 0
+    test rdi, rdi
+    jz .r
+    xor esi, esi
+.len:
+    cmp byte [rdi + rsi], 0
+    je .have_len
+    inc rsi
+    jmp .len
+.have_len:
+    lea rdx, [rel g_css_sheet_url]
+    call url_parse
+    test rax, rax
+    jnz .r
+    mov dword [rel g_css_sheet_ok], 1
+.r:
+    ret
+
+; ============================================================================
 ; css_parse_external_sheet(rdi=doc_ptr, rsi=css_ptr, rdx=css_len) -> rax=0 ok, -1 err
 ; ============================================================================
 css_parse_external_sheet:
@@ -19819,6 +21183,9 @@ css_parse_external_sheet:
     jnz .ext_keep
     mov dword [rel g_layer_count], 0
     mov dword [rel g_import_count], 0
+    mov dword [rel g_ff_count], 0
+    mov dword [rel g_ffr_used], 0
+    mov dword [rel g_fstk_count], 0
 .ext_keep:
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
     mov dword [rel g_css_root_font_px], 16
@@ -19867,7 +21234,11 @@ css_apply_document:
 
     mov dword [rel g_css_keyframes], 0
     mov dword [rel g_css_root_font_px], 16
-    mov dword [rel g_fontface_url_len], 0
+    cmp dword [rbx + DOC_EXT_CSS_COUNT], 0
+    jne .keep_ff                ; faces of external sheets were recorded already
+    mov dword [rel g_ff_count], 0
+    mov dword [rel g_ffr_used], 0
+.keep_ff:
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0
     mov dword [rel g_mask_url_pos], 0

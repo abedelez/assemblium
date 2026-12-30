@@ -6,7 +6,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-extern sys_openat, sys_fstat, sys_mmap, sys_close
+extern sys_openat, sys_fstat, sys_mmap, sys_munmap, sys_close, sys_pread64, sys_getdents64
 extern mem_alloc_pages, mem_zero
 
 %define TTF_CACHE_SLOTS     1024
@@ -19,7 +19,9 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       7
+%define TTF_MAX_FONTS       23
+%define TF_SLOT_WEB0        7           ; web @font-face slots 7..22
+%define TTF_WEB_SLOTS       16
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -167,9 +169,22 @@ ttf_arabic_forms:
     dw 0xFEEF, 0xFEF0, 0x0000, 0x0000   ; 0x0649 ALEF MAKSURA (R)
     dw 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4   ; 0x064A YEH (D)
 
+; Persian letters outside U+0621..U+064A (Presentation Forms-A).
+; Same entry layout: dw isolated, final, initial, medial.
+; The index in this table is the index returned by _ttf_persian_index.
+align 2
+ttf_persian_forms:
+    dw 0xFB56, 0xFB57, 0xFB58, 0xFB59   ; 0 0x067E PEH (D)
+    dw 0xFB7A, 0xFB7B, 0xFB7C, 0xFB7D   ; 1 0x0686 TCHEH (D)
+    dw 0xFB8A, 0xFB8B, 0x0000, 0x0000   ; 2 0x0698 JEH (R)
+    dw 0xFB8E, 0xFB8F, 0xFB90, 0xFB91   ; 3 0x06A9 KEHEH (D)
+    dw 0xFB92, 0xFB93, 0xFB94, 0xFB95   ; 4 0x06AF GAF (D)
+    dw 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF   ; 5 0x06CC FARSI YEH (D)
+
 section .bss
 align 8
 g_ttf_active:       resd 1
+g_ttf_base_rtl:     resb 1          ; 1 = paragraph base direction is RTL (set by layout while drawing a text item)
 g_ttf_units_per_em: resd 1
 g_ttf_loca_fmt:     resd 1
 g_ttf_num_glyphs:   resd 1
@@ -180,6 +195,11 @@ g_ttf_cmap4_segs:   resd 1
 g_ttf_cmap12_groups: resd 1
 g_ttf_font_cnt:     resd 1
 g_ttf_style:        resd 1
+g_ttf_load_slot:    resd 1                  ; slot that ttf_load_memory fills (0 = primary)
+g_ttf_web_fam:      resb TTF_WEB_SLOTS      ; family id of each web slot
+g_ttf_web_bold:     resb TTF_WEB_SLOTS      ; 1 if the face is bold
+g_ttf_web_rcnt:     resd TTF_WEB_SLOTS      ; unicode-range pairs of each web slot (0 = all code points)
+g_ttf_web_rptr:     resq TTF_WEB_SLOTS      ; the (lo, hi) dword pairs
 g_ttf_clip_active:  resd 1
 g_ttf_clip_x0:      resd 1
 g_ttf_clip_y0:      resd 1
@@ -215,10 +235,11 @@ g_ttf_max_y:        resq 1
 
 section .text
 
-global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
+global ttf_sys_family, ttf_stack_add, ttf_set_env, g_ttf_gen
+global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats, ttf_set_load_slot, ttf_web_reset, g_ttf_load_slot
 global ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
 global ttf_set_clip, ttf_clear_clip
-global ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
+global g_ttf_base_rtl, ttf_shape_bidi, ttf_measure_char, ttf_measure_text, ttf_draw_char, ttf_draw_text
 global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
 
@@ -416,10 +437,11 @@ ttf_is_active:
 
 ; ============================================================================
 ; ttf_set_style(edi=style_flags)
-; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif
+; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif,
+; bits 4..7 = web font family id (0 = none)
 ; ============================================================================
 ttf_set_style:
-    and edi, 15
+    and edi, 0xFF
     mov [rel g_ttf_style], edi
     ret
 
@@ -944,7 +966,10 @@ _ttf_ensure_buffers:
 ; ============================================================================
 ttf_load_memory:
     push rbx
+    mov eax, [rel g_ttf_load_slot]
+    imul eax, eax, TF_STRUCT_SIZE
     lea rbx, [rel g_ttf_fonts]
+    add rbx, rax
     mov rdx, rbx
     call _ttf_parse_sfnt_into
     test eax, eax
@@ -965,6 +990,78 @@ ttf_load_memory:
     ret
 .fail:
     xor eax, eax
+    pop rbx
+    ret
+
+; ============================================================================
+; ttf_set_load_slot(edi=slot, esi=family id, edx=bold, rcx=unicode-range pairs, r8d=pair count)
+; Selects the font slot that the next ttf_load_memory fills. For a web slot
+; (TF_SLOT_WEB0..) it also records the family id, the weight and the unicode-range of the
+; face (the range arguments are read only for a web slot).
+; ============================================================================
+ttf_set_load_slot:
+    mov [rel g_ttf_load_slot], edi
+    sub edi, TF_SLOT_WEB0
+    jb .r
+    cmp edi, TTF_WEB_SLOTS
+    jae .r
+    lea rax, [rel g_ttf_web_fam]
+    mov [rax + rdi], sil
+    lea rax, [rel g_ttf_web_bold]
+    mov [rax + rdi], dl
+    lea rax, [rel g_ttf_web_rcnt]
+    mov [rax + rdi * 4], r8d
+    lea rax, [rel g_ttf_web_rptr]
+    mov [rax + rdi * 8], rcx
+.r:
+    ret
+
+; ============================================================================
+; ttf_web_reset()
+; Drops the web fonts of the previous page: the web slots become inactive and,
+; if any was active, the glyph cache is cleared. Load target goes back to slot 0.
+; ============================================================================
+ttf_web_reset:
+    push rbx
+    push r12
+    inc dword [rel g_ttf_gen]
+    mov dword [rel g_ttf_load_slot], 0
+    xor eax, eax                ; 1 if the glyph cache must go: a slot was active or stacks existed
+    cmp dword [rel g_ttf_nstack], 0
+    setne al
+    mov dword [rel g_ttf_nstack], 0
+    mov dword [rel g_sys_nfam], 0
+    mov dword [rel g_sys_reg_n], 0
+    lea rbx, [rel g_ttf_fonts + TF_SLOT_WEB0 * TF_STRUCT_SIZE]
+    xor r12d, r12d              ; slot index
+.lp:
+    cmp dword [rbx + TF_ACTIVE], 0
+    je .nx
+    mov dword [rbx + TF_ACTIVE], 0
+    mov eax, 1
+    lea rcx, [rel g_ttf_web_sys]
+    cmp byte [rcx + r12], 0
+    je .nx
+    mov byte [rcx + r12], 0     ; an installed font: unmap the file
+    push rax
+    mov rdi, [rbx + TF_DATA]
+    mov rsi, [rbx + TF_SIZE_BYTES]
+    call sys_munmap
+    pop rax
+.nx:
+    add rbx, TF_STRUCT_SIZE
+    inc r12d
+    cmp r12d, TTF_WEB_SLOTS
+    jb .lp
+    test eax, eax
+    jz .r
+    cmp qword [rel g_ttf_cache_ptr], 0
+    je .r
+    sub rsp, 8
+    call _ttf_ensure_buffers
+    add rsp, 8
+.r:
+    pop r12
     pop rbx
     ret
 
@@ -2475,7 +2572,7 @@ _ttf_get_glyph_slot:
 
     ; Pack style_key into high 16 bits of cache key: key_px = (style << 16) | px_size
     mov edx, [rel g_ttf_style]
-    and edx, 7
+    and edx, 0xFF
     mov eax, edx
     shl eax, 16
     or eax, r13d                ; eax = key_px
@@ -2514,6 +2611,98 @@ _ttf_get_glyph_slot:
     push r15
     sub rsp, 8                  ; align stack: 3 + 1 + 2 pushes = 6 (even) + 8 = aligned!
     lea r14, [rel g_ttf_fonts]
+    ; Font stack (style bits 4..7): the families of the font-family list that have a loaded
+    ; face (web or installed). Each family is tried in list order; in a family the face with the
+    ; wanted weight comes before the others, and a later @font-face before an earlier one. If
+    ; no family has the glyph, the normal order below is used.
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    jz .no_web
+    push 0                      ; [rsp + 24] index in the stack
+    push 0                      ; [rsp + 16] family id
+    push 0                      ; [rsp + 8]  candidate font ptr (any weight)
+    push 0                      ; [rsp + 0]  candidate glyph id
+.fam_lp:
+    mov eax, [rel g_ttf_style]
+    shr eax, 4
+    and eax, 15
+    lea rcx, [rel g_ttf_stacks]
+    lea rcx, [rcx + rax * 8 - 8]
+    mov rdx, [rsp + 24]
+    movzx eax, byte [rcx + rdx]
+    test eax, eax
+    jz .web_none
+    mov [rsp + 16], rax
+    mov qword [rsp + 8], 0
+    mov qword [rsp], 0
+    mov r15d, TTF_WEB_SLOTS - 1 ; web slot index, last first
+.web_lp:
+    lea rcx, [rel g_ttf_web_fam]
+    movzx edx, byte [rcx + r15]
+    cmp rdx, [rsp + 16]
+    jne .web_next
+    lea eax, [r15 + TF_SLOT_WEB0]
+    imul rdx, rax, TF_STRUCT_SIZE
+    lea rdi, [r14 + rdx]
+    cmp dword [rdi + TF_ACTIVE], 0
+    je .web_next
+    ; unicode-range: the face serves only the code points of its ranges (none = all)
+    lea rcx, [rel g_ttf_web_rcnt]
+    mov ecx, [rcx + r15 * 4]
+    test ecx, ecx
+    jz .in_range
+    lea rdx, [rel g_ttf_web_rptr]
+    mov rdx, [rdx + r15 * 8]
+.rng_lp:
+    cmp r12d, [rdx]
+    jb .rng_nx
+    cmp r12d, [rdx + 4]
+    jbe .in_range
+.rng_nx:
+    add rdx, 8
+    dec ecx
+    jnz .rng_lp
+    jmp .web_next
+.in_range:
+    mov esi, r12d
+    push rdi
+    sub rsp, 8
+    call _ttf_find_glyph_in_font
+    add rsp, 8
+    pop rdi
+    test eax, eax
+    jz .web_next
+    lea rcx, [rel g_ttf_web_bold]
+    movzx edx, byte [rcx + r15]
+    mov ecx, [rel g_ttf_style]
+    and ecx, 1
+    cmp edx, ecx
+    je .web_exact
+    cmp qword [rsp + 8], 0
+    jne .web_next
+    mov [rsp + 8], rdi
+    mov [rsp], rax
+.web_next:
+    dec r15d
+    jns .web_lp
+    mov rdx, [rsp + 8]
+    mov rax, [rsp]
+    test rdx, rdx
+    jnz .web_cand
+    inc qword [rsp + 24]        ; no face of this family has the glyph: next family
+    jmp .fam_lp
+.web_cand:
+    add rsp, 32
+    jmp .fb_done
+.web_none:
+    add rsp, 32
+    jmp .no_web
+.web_exact:
+    mov rdx, rdi
+    add rsp, 32
+    jmp .fb_done
+.no_web:
     mov eax, [rel g_ttf_style]
     test eax, TTF_STYLE_MONO
     jnz .ord_mono
@@ -2607,6 +2796,33 @@ _ttf_has_bidi_bytes:
     ret
 
 ; ============================================================================
+; Internal: _ttf_persian_index(edi=cp) -> eax (index in ttf_persian_forms, or -1)
+; Persian letters that are not in U+0621..U+064A. Changes only eax.
+; ============================================================================
+_ttf_persian_index:
+    mov eax, 0
+    cmp edi, 0x067E
+    je .ret
+    mov eax, 1
+    cmp edi, 0x0686
+    je .ret
+    mov eax, 2
+    cmp edi, 0x0698
+    je .ret
+    mov eax, 3
+    cmp edi, 0x06A9
+    je .ret
+    mov eax, 4
+    cmp edi, 0x06AF
+    je .ret
+    mov eax, 5
+    cmp edi, 0x06CC
+    je .ret
+    mov eax, -1
+.ret:
+    ret
+
+; ============================================================================
 ; Internal: _ttf_ar_join_class(edi=cp) -> eax
 ;   0 = non-joining, 1 = right-joining, 2 = dual-joining, 3 = transparent mark
 ; ============================================================================
@@ -2619,9 +2835,9 @@ _ttf_ar_join_class:
     je .trans
 .chk_letter:
     cmp edi, 0x0621
-    jb .none
+    jb .chk_persian
     cmp edi, 0x064A
-    ja .none
+    ja .chk_persian
     sub edi, 0x0621
     lea r8, [rel ttf_arabic_forms]
     cmp word [r8 + rdi * 8 + 4], 0
@@ -2631,6 +2847,16 @@ _ttf_ar_join_class:
 .none:
     xor eax, eax
     ret
+.chk_persian:
+    call _ttf_persian_index     ; edi = cp (unchanged on this path)
+    test eax, eax
+    js .none
+    lea r8, [rel ttf_persian_forms]
+    cmp word [r8 + rax * 8 + 4], 0
+    jne .dual
+    cmp word [r8 + rax * 8 + 2], 0
+    jne .right
+    jmp .none
 .right:
     mov eax, 1
     ret
@@ -2739,11 +2965,85 @@ _ttf_mirror_bracket:
     ret
 
 ; ============================================================================
+; Internal: _ttf_rev_range(rsi=cps, ecx=lo, edx=hi)
+; Reverses cps[lo..hi] in place and mirrors paired brackets. Clobbers eax, edi, ecx, edx, r8d.
+; ============================================================================
+_ttf_rev_range:
+.lp:
+    cmp ecx, edx
+    jge .mid
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov r8d, eax
+    mov edi, [rsi + rdx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+    mov [rsi + rdx * 4], r8d
+    inc ecx
+    dec edx
+    jmp .lp
+.mid:
+    jne .ret
+    mov edi, [rsi + rcx * 4]
+    call _ttf_mirror_bracket
+    mov [rsi + rcx * 4], eax
+.ret:
+    ret
+
+; ============================================================================
+; Internal: _ttf_bidi_class(edi=cp) -> eax: 0 neutral, 1 strong LTR (letter), 2 number, 3 strong RTL
+; Numbers: ASCII digits, U+0660..U+0669 and U+06F0..U+06F9.
+; ============================================================================
+_ttf_bidi_class:
+    mov eax, edi
+    sub eax, 0x30
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x0660
+    cmp eax, 9
+    jbe .digit
+    mov eax, edi
+    sub eax, 0x06F0
+    cmp eax, 9
+    jbe .digit
+    cmp edi, 0x00AB
+    je .neutral
+    cmp edi, 0x00BB
+    je .neutral
+    lea eax, [rdi - 0x2000]
+    cmp eax, 0x6F
+    jbe .neutral                ; general punctuation (dashes, quotes, ZW chars)
+    push rdi
+    call _ttf_is_rtl
+    pop rdi
+    test eax, eax
+    jnz .rtl
+    push rdi
+    call _ttf_is_bidi_neutral
+    pop rdi
+    test eax, eax
+    jnz .neutral
+    mov eax, 1
+    ret
+.digit:
+    mov eax, 2
+    ret
+.rtl:
+    mov eax, 3
+    ret
+.neutral:
+    xor eax, eax
+    ret
+
+; ============================================================================
 ; ttf_shape_bidi(rdi=src_utf8, rsi=src_len, rdx=out_codepoints_u32, ecx=max_cps)
 ; -> eax = num_cps
 ; Pure-ASM Unicode BiDi + Arabic Contextual Shaper:
 ; - Fast path when all bytes < 0xD6 (ASCII/Latin/European: decode only, 0 BiDi)
-; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B)
+; - Arabic contextual joining (U+0621..U+064A -> Presentation Forms-B;
+;   Persian PEH/TCHEH/JEH/KEHEH/GAF/FARSI YEH -> Presentation Forms-A)
+; - ZWNJ (U+200C) breaks joining and is removed; Persian digits stay LTR
 ; - 4 Lam+Alef ligatures (U+0644 + U+0622/0623/0625/0627 -> U+FEF5..U+FEFC)
 ; - Visual reversal of contiguous RTL runs (Arabic/Hebrew + sandwiched neutrals)
 ; ============================================================================
@@ -2809,6 +3109,14 @@ ttf_shape_bidi:
     jge .ar_done
     mov eax, [r14 + r12 * 4]    ; cp
 
+    ; ZWNJ (U+200C): ends joining and is not drawn
+    cmp eax, 0x200C
+    jne .ar_chk_trans
+    xor ebx, ebx
+    inc r12d
+    jmp .ar_loop
+
+.ar_chk_trans:
     ; Transparent diacritics (U+064B..U+065F, U+0670) preserve prev_joins_left
     cmp eax, 0x064B
     jb .ar_chk_lam
@@ -2855,15 +3163,30 @@ ttf_shape_bidi:
 
 .ar_chk_range:
     cmp eax, 0x0621
-    jb .ar_passthrough
+    jb .ar_chk_persian
     cmp eax, 0x064A
-    ja .ar_passthrough
+    ja .ar_chk_persian
 
     ; Lookup Presentation Forms-B entry for (cp - 0x0621)
     mov ecx, eax
     sub ecx, 0x0621
     lea r8, [rel ttf_arabic_forms]
     lea r8, [r8 + rcx * 8]
+    jmp .ar_have_entry
+
+.ar_chk_persian:
+    ; Persian letters: PEH, TCHEH, JEH, KEHEH, GAF, FARSI YEH
+    mov edi, eax
+    call _ttf_persian_index
+    test eax, eax
+    jns .ar_persian_hit
+    mov eax, edi
+    jmp .ar_passthrough
+.ar_persian_hit:
+    lea r8, [rel ttf_persian_forms]
+    lea r8, [r8 + rax * 8]
+
+.ar_have_entry:
     movzx r9d, word [r8]        ; isolated
     test r9d, r9d
     jz .ar_passthrough          ; unused slot 0x063B..0x063F
@@ -2942,6 +3265,9 @@ ttf_shape_bidi:
 .ar_done:
     mov ebp, r13d               ; updated codepoint count
 
+    cmp byte [rel g_ttf_base_rtl], 0
+    jne .base_rtl
+
     ; Pass 3: Visual reversal of contiguous RTL runs
     xor r12d, r12d              ; i = 0
 .bidi_loop:
@@ -2997,12 +3323,133 @@ ttf_shape_bidi:
     call _ttf_mirror_bracket
     mov [r14 + rcx * 4], eax
 .rev_done:
+    ; Numbers stay left-to-right: reverse each run of U+06F0..U+06F9 back
+    mov ecx, r12d
+.dg_scan:
+    cmp ecx, r13d
+    jg .dg_done
+    mov eax, [r14 + rcx * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_next
+    mov edx, ecx                ; start of the digit run
+.dg_ext:
+    lea r9d, [rcx + 1]
+    cmp r9d, r13d
+    jg .dg_rev
+    mov eax, [r14 + r9 * 4]
+    sub eax, 0x06F0
+    cmp eax, 9
+    ja .dg_rev
+    mov ecx, r9d
+    jmp .dg_ext
+.dg_rev:
+    mov r8d, ecx                ; end
+    mov r10d, edx               ; start
+.dg_swap:
+    cmp r10d, r8d
+    jge .dg_next
+    mov eax, [r14 + r10 * 4]
+    mov r11d, [r14 + r8 * 4]
+    mov [r14 + r10 * 4], r11d
+    mov [r14 + r8 * 4], eax
+    inc r10d
+    dec r8d
+    jmp .dg_swap
+.dg_next:
+    inc ecx
+    jmp .dg_scan
+.dg_done:
     lea r12d, [r13d + 1]
     jmp .bidi_loop
 
 .bidi_next:
     inc r12d
     jmp .bidi_loop
+
+    ; Pass 3 for an RTL base direction (UAX #9, paragraph level 1).
+    ; Step 1, in logical order: reverse each LTR run (letters, numbers) in place.
+    ;   A run starts at a letter (class L) or a number (class D). Next chars join it when
+    ;   they touch it, or when only neutrals lie between and the run so far ends in L
+    ;   (rules W7, N1). A number that follows only numbers joins over one "," "." ":" "/"
+    ;   (rule W4). An RTL char ends the run. Neutrals next to RTL text keep the base direction.
+    ; Step 2: reverse the whole text. Chars of a run are reversed twice, so they keep
+    ;   their reading order and only the run moves.
+.base_rtl:
+    test ebp, ebp
+    jle .done
+    xor r12d, r12d              ; i = 0
+.br_scan:
+    cmp r12d, ebp
+    jge .br_flip
+    mov edi, [r14 + r12 * 4]
+    call _ttf_bidi_class
+    cmp eax, 1
+    je .br_start_l
+    cmp eax, 2
+    je .br_start_d
+    inc r12d
+    jmp .br_scan
+.br_start_l:
+    mov r9d, 1                  ; state: run so far ends in L
+    jmp .br_run
+.br_start_d:
+    xor r9d, r9d                ; state: run so far is only numbers
+.br_run:
+    mov r13d, r12d              ; run_end = run_start
+    lea ebx, [r12d + 1]         ; j
+.br_ext:
+    cmp ebx, ebp
+    jge .br_rev
+    mov edi, [r14 + rbx * 4]
+    call _ttf_bidi_class
+    test eax, eax
+    jz .br_gap                  ; neutral: look further
+    cmp eax, 3
+    je .br_rev                  ; RTL char ends the run
+    lea ecx, [r13d + 1]
+    cmp ebx, ecx
+    je .br_merge                ; touches the run
+    test r9d, r9d
+    jnz .br_merge               ; L, neutrals, then L or number
+    cmp eax, 2
+    jne .br_rev
+    lea ecx, [r13d + 2]
+    cmp ebx, ecx
+    jne .br_rev
+    mov edi, [r14 + r13 * 4 + 4]    ; the one neutral between two numbers
+    cmp edi, ','
+    je .br_merge
+    cmp edi, '.'
+    je .br_merge
+    cmp edi, ':'
+    je .br_merge
+    cmp edi, '/'
+    jne .br_rev
+.br_merge:
+    cmp eax, 1
+    jne .br_m2
+    mov r9d, 1                  ; an L char makes the run end in L
+.br_m2:
+    mov r13d, ebx
+    inc ebx
+    jmp .br_ext
+.br_gap:
+    inc ebx
+    jmp .br_ext
+.br_rev:
+    mov rsi, r14
+    mov ecx, r12d
+    mov edx, r13d
+    call _ttf_rev_range
+    lea r12d, [r13d + 1]
+    jmp .br_scan
+.br_flip:
+    mov rsi, r14
+    xor ecx, ecx
+    lea edx, [rbp - 1]
+    call _ttf_rev_range
+    jmp .done
 
 .done:
     mov eax, ebp
@@ -3464,3 +3911,968 @@ ttf_draw_text:
 .ret_zero:
     xor eax, eax
     ret
+
+; ============================================================================
+; Installed (system) fonts by family name
+;
+; ttf_sys_family looks a CSS family name up in an index of the installed TrueType (glyf)
+; fonts and loads the regular and the bold face into free web slots, so that an installed
+; font works like a web font whose source is a local file. The index is built on the first
+; lookup: /usr/share/fonts, $HOME/.local/share/fonts and $HOME/.fonts are scanned
+; recursively for .ttf/.otf files with glyf outlines; the name table gives the family names
+; (nameID 1 and 16, ASCII only) and OS/2 the weight. Not covered: CFF (OTTO) fonts,
+; collections (.ttc), compressed or web fonts on disk, non-ASCII family names, and the weight
+; axis of variable fonts (the default instance is used).
+; ============================================================================
+%define TTF_SYS_IDX_MAX     16384
+%define TTF_SYS_STRIDE      16              ; entry: hash, path offset, weight, flags (bit 0 italic)
+%define TTF_SYS_POOL_BYTES  (1024 * 1024)   ; paths of the indexed files
+%define TTF_SYS_BUF_BYTES   (65536 + 1024)  ; one name table + the table directory
+%define TTF_SYS_FAM0        100             ; family id of the first installed family
+%define TTF_SYS_REG         8               ; installed families loaded per page
+%define TTF_SYS_NAMES       32              ; looked-up family names cached per page
+%define TTF_SYS_DEPTH       10
+
+; ttf_set_env(rdi=envp) - environment of the process (for $HOME)
+ttf_set_env:
+    mov [rel g_ttf_envp], rdi
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_hash_bytes(rdi=ptr, rsi=len) -> eax = hash of a family name (0 = empty)
+; Same rules as css_hash_family: case-insensitive, white space collapsed, ends trimmed.
+; Clobbers rcx, rdx, rdi, rsi.
+; ----------------------------------------------------------------------------
+_ttf_hash_bytes:
+.skip:
+    test rsi, rsi
+    jz .empty
+    movzx ecx, byte [rdi]
+    cmp ecx, ' '
+    je .adv
+    cmp ecx, 9
+    je .adv
+    cmp ecx, 10
+    je .adv
+    cmp ecx, 13
+    jne .go
+.adv:
+    inc rdi
+    dec rsi
+    jmp .skip
+.go:
+    mov eax, 0x811C9DC5
+    xor edx, edx                ; pending space
+.lp:
+    test rsi, rsi
+    jz .fin
+    movzx ecx, byte [rdi]
+    inc rdi
+    dec rsi
+    cmp ecx, ' '
+    je .sp
+    cmp ecx, 9
+    je .sp
+    cmp ecx, 10
+    je .sp
+    cmp ecx, 13
+    je .sp
+    test edx, edx
+    jz .fold
+    xor eax, ' '
+    imul eax, eax, 16777619
+    xor edx, edx
+.fold:
+    cmp ecx, 'A'
+    jb .mix
+    cmp ecx, 'Z'
+    ja .mix
+    or ecx, 0x20
+.mix:
+    xor eax, ecx
+    imul eax, eax, 16777619
+    jmp .lp
+.sp:
+    mov edx, 1
+    jmp .lp
+.fin:
+    cmp eax, 0x811C9DC5
+    jne .nz
+.empty:
+    xor eax, eax
+    ret
+.nz:
+    test eax, eax
+    jnz .ret
+    mov eax, 1
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_sys_add(edi=hash, esi=weight, edx=flags) - appends an index entry for the file whose
+; path is in g_sys_path (the path is copied to the pool once per file).
+; ----------------------------------------------------------------------------
+_ttf_sys_add:
+    mov eax, [rel g_sys_idx_n]
+    cmp eax, TTF_SYS_IDX_MAX
+    jae .r
+    mov ecx, [rel g_sys_cur_off]
+    cmp ecx, -1
+    jne .have
+    mov ecx, [rel g_sys_pool_n]
+    mov r8d, [rel g_sys_pathlen]
+    lea r9d, [rcx + r8 + 1]
+    cmp r9d, TTF_SYS_POOL_BYTES
+    ja .r
+    mov [rel g_sys_cur_off], ecx
+    mov [rel g_sys_pool_n], r9d
+    push rsi
+    push rdi
+    mov rdi, [rel g_sys_pool_ptr]
+    add rdi, rcx
+    lea rsi, [rel g_sys_path]
+    lea ecx, [r8 + 1]
+    rep movsb
+    pop rdi
+    pop rsi
+    mov eax, [rel g_sys_idx_n]
+    mov ecx, [rel g_sys_cur_off]
+.have:
+    shl eax, 4
+    add rax, [rel g_sys_idx_ptr]
+    mov [rax], edi
+    mov [rax + 4], ecx
+    mov [rax + 8], esi
+    mov [rax + 12], edx
+    inc dword [rel g_sys_idx_n]
+.r:
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_sys_index_file() - indexes the font file named by g_sys_path (NUL-terminated)
+; ----------------------------------------------------------------------------
+_ttf_sys_index_file:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 256                ; [0..63] OS/2, [64..191] name, [200] name off, [204] name len,
+                                ; [208] OS/2 off, [212] OS/2 len, [216] has glyf, [220] record count,
+                                ; [224] seen count, [228..259) seen hashes (6)
+    mov r12, [rel g_sys_buf_ptr]
+    test r12, r12
+    jz .ret
+    mov dword [rel g_sys_cur_off], -1
+    mov edi, AT_FDCWD
+    lea rsi, [rel g_sys_path]
+    xor edx, edx
+    xor ecx, ecx
+    call sys_openat
+    test rax, rax
+    js .ret
+    mov ebx, eax
+    mov edi, ebx
+    mov rsi, r12
+    mov edx, 1024
+    xor ecx, ecx
+    call sys_pread64
+    cmp rax, 12
+    jl .close
+    mov r15, rax                ; bytes of the table directory read
+    mov eax, [r12]
+    cmp eax, 0x00000100         ; 00 01 00 00: TrueType outlines
+    je .ver
+    cmp eax, 0x65757274         ; 'true'
+    jne .close
+.ver:
+    movzx ecx, word [r12 + 4]
+    rol cx, 8                   ; numTables
+    lea rax, [r15 - 12]
+    shr rax, 4
+    cmp ecx, eax
+    cmova ecx, eax
+    xor eax, eax
+    mov [rsp + 200], rax
+    mov [rsp + 208], rax
+    mov [rsp + 216], rax
+    mov [rsp + 224], rax
+    lea rsi, [r12 + 12]
+.tl:
+    test ecx, ecx
+    jz .tl_done
+    mov eax, [rsi]
+    cmp eax, 0x656D616E         ; 'name'
+    jne .t_os2
+    mov edx, [rsi + 8]
+    bswap edx
+    mov [rsp + 200], edx
+    mov edx, [rsi + 12]
+    bswap edx
+    mov [rsp + 204], edx
+    jmp .tl_next
+.t_os2:
+    cmp eax, 0x322F534F         ; 'OS/2'
+    jne .t_glyf
+    mov edx, [rsi + 8]
+    bswap edx
+    mov [rsp + 208], edx
+    mov edx, [rsi + 12]
+    bswap edx
+    mov [rsp + 212], edx
+    jmp .tl_next
+.t_glyf:
+    cmp eax, 0x66796C67         ; 'glyf'
+    jne .tl_next
+    mov dword [rsp + 216], 1
+.tl_next:
+    add rsi, 16
+    dec ecx
+    jmp .tl
+.tl_done:
+    cmp dword [rsp + 216], 0
+    je .close
+    cmp dword [rsp + 212], 64
+    jb .close
+    cmp dword [rsp + 204], 18
+    jb .close
+    mov edi, ebx
+    mov rsi, rsp
+    mov edx, 64
+    mov ecx, [rsp + 208]
+    call sys_pread64
+    cmp rax, 64
+    jl .close
+    movzx r13d, word [rsp + 4]
+    rol r13w, 8                 ; usWeightClass
+    movzx eax, word [rsp + 62]
+    rol ax, 8                   ; fsSelection
+    xor r14d, r14d
+    test eax, 0x201             ; italic or oblique
+    jz .upright
+    mov r14d, 1
+.upright:
+    movzx eax, word [rsp + 6]
+    rol ax, 8                   ; usWidthClass (5 = normal), kept in flags bits 8..
+    shl eax, 8
+    or r14d, eax
+    lea eax, [r13 - 1]
+    cmp eax, 999
+    jbe .w_ok
+    mov r13d, 400
+.w_ok:
+    mov edx, [rsp + 204]
+    cmp edx, 65536
+    jbe .nlen
+    mov edx, 65536
+.nlen:
+    mov edi, ebx
+    mov rsi, r12
+    mov ecx, [rsp + 200]
+    call sys_pread64
+    cmp rax, 18
+    jl .close
+    mov [rsp + 204], eax        ; bytes of the name table read
+    movzx eax, word [r12 + 2]
+    rol ax, 8
+    mov [rsp + 220], eax        ; record count
+    movzx r8d, word [r12 + 4]
+    rol r8w, 8                  ; offset of the strings
+    lea r15, [r12 + 6]          ; record
+.rec:
+    cmp dword [rsp + 220], 0
+    je .close
+    dec dword [rsp + 220]
+    mov rax, r15
+    sub rax, r12
+    add eax, 12
+    cmp eax, [rsp + 204]
+    ja .close
+    movzx eax, word [r15 + 6]
+    rol ax, 8                   ; nameID
+    cmp eax, 1
+    je .nid
+    cmp eax, 16
+    jne .rec_next
+.nid:
+    movzx r9d, word [r15]
+    rol r9w, 8                  ; platform
+    movzx r10d, word [r15 + 2]
+    rol r10w, 8                 ; encoding
+    movzx r11d, word [r15 + 8]
+    rol r11w, 8                 ; length in bytes
+    movzx eax, word [r15 + 10]
+    rol ax, 8
+    add eax, r8d                ; offset in the table
+    lea edx, [rax + r11]
+    cmp edx, [rsp + 204]
+    ja .rec_next
+    lea rsi, [r12 + rax]        ; string
+    cmp r11d, 120
+    ja .rec_next
+    xor ecx, ecx
+    cmp r9d, 3
+    jne .mac
+    cmp r10d, 1                 ; Windows, Unicode BMP: UTF-16BE
+    jne .rec_next
+    shr r11d, 1
+.u16:
+    cmp ecx, r11d
+    jae .hash
+    cmp byte [rsi + rcx * 2], 0
+    jne .rec_next               ; not ASCII: not indexed
+    mov al, [rsi + rcx * 2 + 1]
+    cmp al, 0x80
+    jae .rec_next
+    mov [rsp + 64 + rcx], al
+    inc ecx
+    jmp .u16
+.mac:
+    cmp r9d, 1
+    jne .rec_next
+    test r10d, r10d             ; Macintosh, Roman: ASCII part only
+    jnz .rec_next
+.mcp:
+    cmp ecx, r11d
+    jae .hash
+    mov al, [rsi + rcx]
+    cmp al, 0x80
+    jae .rec_next
+    mov [rsp + 64 + rcx], al
+    inc ecx
+    jmp .mcp
+.hash:
+    lea rdi, [rsp + 64]
+    mov esi, ecx
+    push r8
+    push r9
+    call _ttf_hash_bytes
+    pop r9
+    pop r8
+    test eax, eax
+    jz .rec_next
+    mov ecx, [rsp + 224]
+    xor edx, edx
+.seen:
+    cmp edx, ecx
+    jae .newname
+    cmp [rsp + 228 + rdx * 4], eax
+    je .rec_next                ; the file has this name already
+    inc edx
+    jmp .seen
+.newname:
+    cmp ecx, 6
+    jae .rec_next
+    mov [rsp + 228 + rcx * 4], eax
+    inc dword [rsp + 224]
+    mov edi, eax
+    mov esi, r13d
+    mov edx, r14d
+    push r8
+    call _ttf_sys_add
+    pop r8
+.rec_next:
+    add r15, 12
+    jmp .rec
+.close:
+    mov edi, ebx
+    call sys_close
+.ret:
+    add rsp, 256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_sys_scan_dir(edi=depth) - indexes the font files below the directory in g_sys_path
+; ----------------------------------------------------------------------------
+_ttf_sys_scan_dir:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2048
+    mov r14d, edi
+    mov r15d, [rel g_sys_pathlen]
+    lea rsi, [rel g_sys_path]
+    mov byte [rsi + r15], 0
+    mov edi, AT_FDCWD
+    mov edx, 0x10000            ; O_RDONLY | O_DIRECTORY
+    xor ecx, ecx
+    call sys_openat
+    test rax, rax
+    js .ret
+    mov ebx, eax
+.rd:
+    mov edi, ebx
+    mov rsi, rsp
+    mov edx, 2048
+    call sys_getdents64
+    test rax, rax
+    jle .close
+    mov r12, rax
+    xor r13d, r13d
+.ent:
+    cmp r13, r12
+    jae .rd
+    lea r8, [rsp + r13]
+    cmp byte [r8 + 19], '.'     ; ".", ".." and hidden entries
+    je .next
+    lea r9, [r8 + 19]
+    mov eax, r15d
+    lea rdi, [rel g_sys_path]
+    mov byte [rdi + rax], '/'
+    inc eax
+    xor ecx, ecx
+.cp:
+    cmp eax, 1000
+    jae .restore
+    mov dl, [r9 + rcx]
+    mov [rdi + rax], dl
+    test dl, dl
+    jz .copied
+    inc eax
+    inc ecx
+    jmp .cp
+.copied:
+    mov [rel g_sys_pathlen], eax
+    cmp byte [r8 + 18], 4       ; DT_DIR
+    jne .file
+    cmp r14d, TTF_SYS_DEPTH
+    jae .restore
+    lea edi, [r14 + 1]
+    call _ttf_sys_scan_dir
+    jmp .restore
+.file:
+    cmp ecx, 5
+    jb .restore
+    mov edx, [r9 + rcx - 4]
+    or edx, 0x20202020
+    cmp edx, 0x6674742E         ; ".ttf"
+    je .index
+    cmp edx, 0x66746F2E         ; ".otf"
+    jne .restore
+.index:
+    call _ttf_sys_index_file
+.restore:
+    mov [rel g_sys_pathlen], r15d
+.next:
+    movzx ecx, word [rsp + r13 + 16]
+    add r13, rcx
+    jmp .ent
+.close:
+    mov edi, ebx
+    call sys_close
+.ret:
+    add rsp, 2048
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; _ttf_sys_scan_root(rdi=prefix, rsi=suffix or 0) - indexes the tree at prefix + suffix
+_ttf_sys_scan_root:
+    lea rdx, [rel g_sys_path]
+    xor eax, eax
+.p:
+    mov cl, [rdi + rax]
+    test cl, cl
+    jz .p_done
+    cmp eax, 800
+    jae .r
+    mov [rdx + rax], cl
+    inc eax
+    jmp .p
+.p_done:
+    test rsi, rsi
+    jz .set
+    xor ecx, ecx
+.s:
+    mov r8b, [rsi + rcx]
+    test r8b, r8b
+    jz .set
+    mov [rdx + rax], r8b
+    inc eax
+    inc ecx
+    jmp .s
+.set:
+    mov [rel g_sys_pathlen], eax
+    xor edi, edi
+    sub rsp, 8
+    call _ttf_sys_scan_dir
+    add rsp, 8
+.r:
+    ret
+
+; _ttf_sys_scan_all() - builds the index once
+_ttf_sys_scan_all:
+    push rbx
+    mov dword [rel g_sys_scanned], 1
+    mov rdi, TTF_SYS_IDX_MAX * TTF_SYS_STRIDE + TTF_SYS_POOL_BYTES + TTF_SYS_BUF_BYTES
+    call mem_alloc_pages
+    test rax, rax
+    jz .out
+    mov [rel g_sys_idx_ptr], rax
+    lea rdx, [rax + TTF_SYS_IDX_MAX * TTF_SYS_STRIDE]
+    mov [rel g_sys_pool_ptr], rdx
+    add rdx, TTF_SYS_POOL_BYTES
+    mov [rel g_sys_buf_ptr], rdx
+    lea rdi, [rel ttf_sys_root0]
+    xor esi, esi
+    call _ttf_sys_scan_root
+    mov rbx, [rel g_ttf_envp]
+    test rbx, rbx
+    jz .out
+.env:
+    mov rsi, [rbx]
+    test rsi, rsi
+    jz .out
+    add rbx, 8
+    cmp dword [rsi], 0x454D4F48 ; "HOME"
+    jne .env
+    cmp byte [rsi + 4], '='
+    jne .env
+    lea rdi, [rsi + 5]
+    lea rsi, [rel ttf_sys_home1]
+    call _ttf_sys_scan_root
+    mov rsi, [rbx - 8]
+    lea rdi, [rsi + 5]
+    lea rsi, [rel ttf_sys_home2]
+    call _ttf_sys_scan_root
+.out:
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_sys_slot_load(rdi=index entry, esi=family id) -> eax = 1 if the face is loaded
+; ----------------------------------------------------------------------------
+_ttf_sys_slot_load:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13d, esi
+    xor ebx, ebx
+.f:
+    cmp ebx, TTF_WEB_SLOTS
+    jae .no
+    lea eax, [rbx + TF_SLOT_WEB0]
+    imul rax, rax, TF_STRUCT_SIZE
+    lea rsi, [rel g_ttf_fonts]
+    add rsi, rax
+    cmp dword [rsi + TF_ACTIVE], 0
+    je .got
+    inc ebx
+    jmp .f
+.got:
+    mov rdi, [rel g_sys_pool_ptr]
+    mov eax, [r12 + 4]
+    add rdi, rax
+    call _ttf_load_file_into
+    test eax, eax
+    jz .no
+    lea rax, [rel g_ttf_web_fam]
+    mov [rax + rbx], r13b
+    xor ecx, ecx
+    cmp dword [r12 + 8], 600
+    setae cl
+    lea rax, [rel g_ttf_web_bold]
+    mov [rax + rbx], cl
+    lea rax, [rel g_ttf_web_rcnt]
+    mov dword [rax + rbx * 4], 0
+    lea rax, [rel g_ttf_web_sys]
+    mov byte [rax + rbx], 1
+    mov eax, 1
+    jmp .r
+.no:
+    xor eax, eax
+.r:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_sys_load(edi=family name hash) -> eax = family id of the installed family (0 = none)
+; Loads the face nearest to weight 400 and the one nearest to 700 (upright faces only).
+; ----------------------------------------------------------------------------
+_ttf_sys_load:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; [0] regular entry, [8] bold entry, [16] regular key, [20] bold key
+    mov r12d, edi
+    cmp dword [rel g_sys_scanned], 0
+    jne .scanned
+    call _ttf_sys_scan_all
+.scanned:
+    mov r13, [rel g_sys_idx_ptr]
+    test r13, r13
+    jz .none
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
+    mov dword [rsp + 16], -1
+    mov dword [rsp + 20], -1
+    mov ecx, [rel g_sys_idx_n]
+    mov rsi, r13
+.scan:
+    test ecx, ecx
+    jz .picked
+    cmp [rsi], r12d
+    jne .nx
+    test dword [rsi + 12], 1
+    jnz .nx                     ; italic
+    mov eax, [rsi + 8]          ; weight
+    movzx r9d, byte [rsi + 13]  ; width class: the nearest to normal (5) breaks ties
+    sub r9d, 5
+    jns .wd
+    neg r9d
+.wd:
+    cmp r9d, 15
+    jbe .wd2
+    mov r9d, 15
+.wd2:
+    ; regular key: 400 -> 0, 500 -> 1, below 400 downwards, above 500 upwards
+    cmp eax, 500
+    jne .r1
+    mov edx, 1
+    jmp .r3
+.r1:
+    cmp eax, 400
+    ja .r2
+    mov edx, 400
+    sub edx, eax
+    jmp .r3
+.r2:
+    lea edx, [rax + 1000]
+.r3:
+    shl edx, 4
+    or edx, r9d
+    cmp edx, [rsp + 16]
+    jae .bold
+    mov [rsp + 16], edx
+    mov [rsp], rsi
+.bold:
+    ; bold key: 700 and above upwards, then below 700 downwards
+    cmp eax, 700
+    jb .b1
+    lea edx, [rax - 700]
+    jmp .b2
+.b1:
+    mov edx, 1700
+    sub edx, eax
+.b2:
+    shl edx, 4
+    or edx, r9d
+    cmp edx, [rsp + 20]
+    jae .nx
+    mov [rsp + 20], edx
+    mov [rsp + 8], rsi
+.nx:
+    add rsi, TTF_SYS_STRIDE
+    dec ecx
+    jmp .scan
+.picked:
+    mov r14, [rsp]
+    test r14, r14
+    jz .none
+    ; the same file already loaded under another name: reuse its family id
+    mov ecx, [rel g_sys_reg_n]
+    xor edx, edx
+.reg:
+    cmp edx, ecx
+    jae .newfam
+    lea rax, [rel g_sys_reg_off]
+    mov eax, [rax + rdx * 4]
+    cmp eax, [r14 + 4]
+    je .reuse
+    inc edx
+    jmp .reg
+.reuse:
+    lea eax, [rdx + TTF_SYS_FAM0]
+    jmp .out
+.newfam:
+    cmp ecx, TTF_SYS_REG
+    jae .none
+    lea r15d, [rcx + TTF_SYS_FAM0]
+    mov rdi, r14
+    mov esi, r15d
+    call _ttf_sys_slot_load
+    test eax, eax
+    jz .none
+    mov ecx, [rel g_sys_reg_n]
+    lea rax, [rel g_sys_reg_off]
+    mov edx, [r14 + 4]
+    mov [rax + rcx * 4], edx
+    inc dword [rel g_sys_reg_n]
+    ; the bold face, if the family has a distinct one
+    mov rdi, [rsp + 8]
+    test rdi, rdi
+    jz .done_fam
+    cmp rdi, r14
+    je .done_fam
+    cmp dword [rdi + 8], 600
+    jb .done_fam
+    mov eax, [rdi + 4]
+    cmp eax, [r14 + 4]
+    je .done_fam
+    mov esi, r15d
+    call _ttf_sys_slot_load
+.done_fam:
+    mov eax, r15d
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; _ttf_alias_find(edi=name hash) -> rax = candidate list of the alias group (0 = none),
+; edx = 1 if the key is a generic family keyword
+; ----------------------------------------------------------------------------
+_ttf_alias_find:
+    push rbx
+    push r12
+    push r13
+    mov r12d, edi
+    lea rbx, [rel ttf_alias_tab]
+.grp:
+    cmp byte [rbx], 0
+    je .none
+    xor r13d, r13d
+    cmp byte [rbx], '*'
+    jne .key
+    mov r13d, 1
+    inc rbx
+.key:
+    mov rdi, rbx
+    xor esi, esi
+.kl:
+    cmp byte [rbx], 0
+    je .kdone
+    inc rbx
+    inc esi
+    jmp .kl
+.kdone:
+    inc rbx                     ; past the key
+    call _ttf_hash_bytes
+    cmp eax, r12d
+    je .hit
+.skip:
+    cmp byte [rbx], 0
+    je .skipped
+.sk1:
+    inc rbx
+    cmp byte [rbx - 1], 0
+    jne .sk1
+    jmp .skip
+.skipped:
+    inc rbx
+    jmp .grp
+.hit:
+    mov rax, rbx
+    mov edx, r13d
+    jmp .r
+.none:
+    xor eax, eax
+    xor edx, edx
+.r:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; ttf_sys_family(rdi=name, rsi=len) -> eax = family id of the installed font (0 = none),
+; edx = 1 if the name is a generic family keyword (the family list ends there)
+; Loads the faces on the first use of a name. Names of one page are cached; the cache and the
+; faces go away with ttf_web_reset.
+; ----------------------------------------------------------------------------
+ttf_sys_family:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    call _ttf_hash_bytes
+    test eax, eax
+    jz .none
+    mov r12d, eax
+    mov ebx, [rel g_sys_nfam]
+    xor ecx, ecx
+.c:
+    cmp ecx, ebx
+    jae .miss
+    lea rdx, [rel g_sys_fam_hash]
+    cmp [rdx + rcx * 4], r12d
+    je .chit
+    inc ecx
+    jmp .c
+.chit:
+    lea rdx, [rel g_sys_fam_id]
+    mov eax, [rdx + rcx * 4]
+    lea rdx, [rel g_sys_fam_gen]
+    movzx edx, byte [rdx + rcx]
+    jmp .out
+.miss:
+    mov edi, r12d
+    call _ttf_alias_find
+    mov r13, rax                ; candidate list or 0
+    mov r14d, edx               ; generic keyword
+    xor r15d, r15d
+    test r14d, r14d
+    jnz .cands
+    mov edi, r12d
+    call _ttf_sys_load          ; the family of that very name first
+    mov r15d, eax
+    test eax, eax
+    jnz .store
+.cands:
+    test r13, r13
+    jz .store
+.cl:
+    cmp byte [r13], 0
+    je .store
+    mov rdi, r13
+    xor esi, esi
+.cl1:
+    cmp byte [r13], 0
+    je .cl2
+    inc r13
+    inc esi
+    jmp .cl1
+.cl2:
+    inc r13
+    call _ttf_hash_bytes
+    mov edi, eax
+    call _ttf_sys_load
+    test eax, eax
+    jz .cl
+    mov r15d, eax
+.store:
+    mov ecx, [rel g_sys_nfam]
+    cmp ecx, TTF_SYS_NAMES
+    jae .res
+    lea rdx, [rel g_sys_fam_hash]
+    mov [rdx + rcx * 4], r12d
+    lea rdx, [rel g_sys_fam_id]
+    mov [rdx + rcx * 4], r15d
+    lea rdx, [rel g_sys_fam_gen]
+    mov [rdx + rcx], r14b
+    inc dword [rel g_sys_nfam]
+.res:
+    mov eax, r15d
+    mov edx, r14d
+    jmp .out
+.none:
+    xor eax, eax
+    xor edx, edx
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; ttf_stack_add(rdi=family ids (bytes), esi=count) -> eax = stack id 1..15 (0 if full)
+; A stack is the list of font families of one font-family value that name a loaded face; text
+; with that stack id (style bits 4..7) takes each glyph from the first family that has it.
+; ----------------------------------------------------------------------------
+ttf_stack_add:
+    cmp esi, 7
+    jbe .n_ok
+    mov esi, 7
+.n_ok:
+    xor eax, eax
+    mov ecx, esi
+.pk:
+    test ecx, ecx
+    jz .packed
+    dec ecx
+    shl rax, 8
+    movzx edx, byte [rdi + rcx]
+    or rax, rdx
+    jmp .pk
+.packed:
+    mov ecx, [rel g_ttf_nstack]
+    lea rdx, [rel g_ttf_stacks]
+    xor r8d, r8d
+.f:
+    cmp r8d, ecx
+    jae .new
+    cmp [rdx + r8 * 8], rax
+    je .found
+    inc r8d
+    jmp .f
+.found:
+    lea eax, [r8 + 1]
+    ret
+.new:
+    cmp ecx, 15
+    jae .full
+    mov [rdx + rcx * 8], rax
+    inc dword [rel g_ttf_nstack]
+    lea eax, [rcx + 1]
+    ret
+.full:
+    xor eax, eax
+    ret
+
+section .rodata
+ttf_sys_root0:      db "/usr/share/fonts", 0
+ttf_sys_home1:      db "/.local/share/fonts", 0
+ttf_sys_home2:      db "/.fonts", 0
+; Family aliases: key, candidates in order of preference, empty string ends a group. A key
+; with * is a generic family keyword. Chrome on Linux maps these through fontconfig to the
+; metric-compatible installed family; the candidates are found by name in the font index.
+ttf_alias_tab:
+    db "*sans-serif", 0, "Arimo", 0, "Liberation Sans", 0, 0
+    db "*serif", 0, "Tinos", 0, "Liberation Serif", 0, 0
+    db "*monospace", 0, "DejaVu Sans Mono", 0, "Liberation Mono", 0, "Cousine", 0, 0
+    db "*system-ui", 0, "Noto Sans", 0, "DejaVu Sans", 0, 0
+    db "arial", 0, "Arimo", 0, "Liberation Sans", 0, 0
+    db "helvetica", 0, "Arimo", 0, "Liberation Sans", 0, 0
+    db "times new roman", 0, "Tinos", 0, "Liberation Serif", 0, 0
+    db "times", 0, "Tinos", 0, "Liberation Serif", 0, 0
+    db "courier new", 0, "Cousine", 0, "Liberation Mono", 0, 0
+    db "courier", 0, "Cousine", 0, "Liberation Mono", 0, 0
+    db 0
+
+section .bss
+g_ttf_envp:         resq 1
+g_ttf_nstack:       resd 1
+g_ttf_gen:          resd 1                  ; counts ttf_web_reset: stack ids of an earlier page are stale
+g_ttf_stacks:       resq 16                 ; stack id n: family ids at [n - 1], 0-terminated
+g_ttf_web_sys:      resb TTF_WEB_SLOTS      ; 1 if the slot holds an installed font (mapped file)
+g_sys_scanned:      resd 1
+g_sys_idx_n:        resd 1
+g_sys_pool_n:       resd 1
+g_sys_pathlen:      resd 1
+g_sys_cur_off:      resd 1
+g_sys_nfam:         resd 1
+g_sys_reg_n:        resd 1
+g_sys_reg_off:      resd TTF_SYS_REG
+g_sys_fam_hash:     resd TTF_SYS_NAMES
+g_sys_fam_id:       resd TTF_SYS_NAMES
+g_sys_fam_gen:      resb TTF_SYS_NAMES
+g_sys_idx_ptr:      resq 1
+g_sys_pool_ptr:     resq 1
+g_sys_buf_ptr:      resq 1
+g_sys_path:         resb 1024
+section .text
