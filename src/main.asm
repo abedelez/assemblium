@@ -25,7 +25,10 @@ extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_h
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
-extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
+extern css_set_sheet_base
+extern css_apply_document, css_parse_external_sheet, css_font_face_entry, css_font_face_range, css_get_ext
+extern utf8_decode_next
+%define MAIN_CPBITS_BYTES   16384   ; one bit per code point of planes 0 and 1
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
@@ -44,7 +47,7 @@ extern storage_init, sw_intercept_fetch
 extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
 extern ext_match_content_css, ext_match_content_js
 extern alsa_init, wasi_set_wad_path
-extern ttf_init, ttf_is_active
+extern ttf_init, ttf_is_active, ttf_set_load_slot, ttf_web_reset
 extern canvas_reset_all
 extern webgl_reset
 extern webgpu_reset, webgpu_get_jit_count, webgpu_get_jit_entry
@@ -2838,10 +2841,14 @@ browser_navigate_ex:
     jne .imp_free
     cmp qword [rsp + URL_MAX_LEN + RESP_BODY_PTR], 0
     je .imp_free
+    mov rdi, rsp                ; the imported sheet's URL: base of its @font-face URLs
+    call css_set_sheet_base
     lea rdi, [rbx + BS_DOC]
     mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
     mov rdx, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
     call css_parse_external_sheet
+    xor edi, edi
+    call css_set_sheet_base
     mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 516], 1
 .imp_free:
     lea rdi, [rsp + URL_MAX_LEN]
@@ -2866,23 +2873,48 @@ browser_navigate_ex:
     mov rdi, rbx
     call browser_render_inline_svgs
 
-    ; Load @font-face WOFF/TTF web font if declared in CSS (unless --block-fonts)
+    ; Load the @font-face web fonts declared in CSS (unless --block-fonts). Each face goes to
+    ; its own font slot; text picks a face by font-family (see ttf.asm).
+    call ttf_web_reset
     test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_FONT
     jnz .skip_webfont_outer
+    lea rdi, [rbx + BS_DOC]
+    call main_scan_text_cps                                ; which code points the page shows
     sub rsp, URL_MAX_LEN + RESP_SIZE + 544
-    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
-    mov esi, 512
-    call css_get_fontface_url
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 520], 0     ; face index
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 528], 0     ; font slots used
+.wf_next:
+    ; Load a face only if the page shows a code point of its unicode-range (like a browser
+    ; that fetches a face on demand), and only while font slots are left.
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    call css_font_face_range
+    mov [rsp + URL_MAX_LEN + RESP_SIZE + 536], rax
+    mov [rsp + URL_MAX_LEN + RESP_SIZE + 532], edx
+    mov rdi, rax
+    mov esi, edx
+    call main_ranges_used
     test eax, eax
+    jz .wf_skip
+    cmp dword [rsp + URL_MAX_LEN + RESP_SIZE + 528], 16    ; TTF_WEB_SLOTS
+    jae .no_webfont
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    call css_font_face_entry
+    test rax, rax
     jz .no_webfont
-    mov edx, eax
+    mov ecx, [rax + 12]
+    mov [rsp + URL_MAX_LEN + RESP_SIZE + 524], ecx         ; url length
+    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    lea rsi, [rax + 16]
+    mov rdx, rcx
+    call mem_copy
+    mov edx, [rsp + URL_MAX_LEN + RESP_SIZE + 524]
     lea rdi, [rbx + BS_CUR_URL]
     lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
     mov rcx, rsp
     mov r8d, URL_MAX_LEN
     call url_resolve
     test rax, rax
-    jle .no_webfont
+    jle .wf_skip
     mov rdi, rsp
     mov rsi, rax
     mov edx, HTTP_GET
@@ -2891,9 +2923,19 @@ browser_navigate_ex:
     lea r9, [rsp + URL_MAX_LEN]
     call http_fetch
     test rax, rax
-    js .no_webfont
+    js .wf_skip
     cmp dword [rsp + URL_MAX_LEN + RESP_STATUS], 200
     jne .wf_free
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    call css_font_face_entry
+    mov esi, [rax + 4]                                     ; family id
+    mov edx, [rax + 8]                                     ; bold
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 528]
+    inc dword [rsp + URL_MAX_LEN + RESP_SIZE + 528]
+    add edi, 7                                             ; TF_SLOT_WEB0
+    mov rcx, [rsp + URL_MAX_LEN + RESP_SIZE + 536]
+    mov r8d, [rsp + URL_MAX_LEN + RESP_SIZE + 532]
+    call ttf_set_load_slot
     mov rdi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
     mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
     cmp rsi, 4
@@ -2911,7 +2953,12 @@ browser_navigate_ex:
 .wf_free:
     lea rdi, [rsp + URL_MAX_LEN]
     call http_response_free
+.wf_skip:
+    inc dword [rsp + URL_MAX_LEN + RESP_SIZE + 520]
+    jmp .wf_next
 .no_webfont:
+    xor edi, edi
+    call ttf_set_load_slot                                 ; load target back to slot 0
     add rsp, URL_MAX_LEN + RESP_SIZE + 544
 .skip_webfont_outer:
 
@@ -3502,10 +3549,16 @@ browser_load_subresources:
     jmp .proc_free
 
 .handle_css:
+    imul rax, r13, URL_MAX_LEN
+    lea rdi, [rel g_sub_urls]
+    add rdi, rax                ; the sheet's URL: base of its @font-face URLs
+    call css_set_sheet_base
     mov rdi, r12
     mov rsi, [r15 + RESP_BODY_PTR]
     mov rdx, [r15 + RESP_BODY_LEN]
     call css_parse_external_sheet
+    xor edi, edi
+    call css_set_sheet_base
 
 .proc_free:
     mov rdi, r15
@@ -5656,3 +5709,107 @@ print_stats_stdout:
 
     pop rbx
     ret
+
+; ============================================================================
+; main_scan_text_cps(rdi=doc) - sets a bit in g_main_cpbits for every code point of the
+; text nodes (planes 0 and 1) except <style> and <script> text; g_main_cphigh = 1 if a code point is above that.
+; ============================================================================
+main_scan_text_cps:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    lea rdi, [rel g_main_cpbits]
+    mov esi, MAIN_CPBITS_BYTES
+    call mem_zero
+    mov dword [rel g_main_cphigh], 0
+    mov r13d, [r12 + DOC_NODE_COUNT]
+    mov r14, [r12 + DOC_NODES_PTR]
+    xor ebx, ebx
+.node:
+    cmp ebx, r13d
+    jae .done
+    mov rax, rbx
+    shl rax, 7                  ; NODE_SIZE = 128
+    lea r15, [r14 + rax]
+    inc ebx
+    cmp dword [r15 + NODE_TYPE], NODE_TEXT
+    jne .node
+    mov eax, [r15 + NODE_PARENT]    ; the text of <style> and <script> is not drawn
+    test eax, eax
+    js .txt
+    shl rax, 7
+    mov eax, [r14 + rax + NODE_TAG_ID]
+    cmp eax, TAG_STYLE
+    je .node
+    cmp eax, TAG_SCRIPT
+    je .node
+.txt:
+    mov rdi, [r15 + NODE_TEXT_PTR]
+    mov esi, [r15 + NODE_TEXT_LEN]
+    test rdi, rdi
+    jz .node
+.cp:
+    test esi, esi
+    jle .node
+    push rdi
+    push rsi
+    call utf8_decode_next
+    pop rsi
+    pop rdi
+    mov ecx, edx
+    add rdi, rcx
+    sub rsi, rcx
+    cmp eax, MAIN_CPBITS_BYTES * 8
+    jae .high
+    lea rcx, [rel g_main_cpbits]
+    bts dword [rcx], eax
+    jmp .cp
+.high:
+    mov dword [rel g_main_cphigh], 1
+    jmp .cp
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; main_ranges_used(rdi=(lo, hi) dword pairs, esi=pair count) -> eax = 1 if the page shows a
+; code point of the ranges (or the count is 0 = all code points), else 0.
+; ============================================================================
+main_ranges_used:
+    mov eax, 1
+    test esi, esi
+    jz .ret
+    lea r8, [rel g_main_cpbits]
+.rng:
+    mov ecx, [rdi]              ; cp
+    mov edx, [rdi + 4]          ; hi
+    cmp edx, MAIN_CPBITS_BYTES * 8
+    jb .lo
+    cmp dword [rel g_main_cphigh], 0
+    jne .ret
+    mov edx, MAIN_CPBITS_BYTES * 8 - 1
+.lo:
+    cmp ecx, edx
+    ja .next
+    bt dword [r8], ecx
+    jc .ret
+    inc ecx
+    jmp .lo
+.next:
+    add rdi, 8
+    dec esi
+    jnz .rng
+    xor eax, eax
+.ret:
+    ret
+
+section .bss
+g_main_cpbits:      resb MAIN_CPBITS_BYTES
+g_main_cphigh:      resd 1
