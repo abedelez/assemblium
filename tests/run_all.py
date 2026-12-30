@@ -836,6 +836,35 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def test_css_aspect_ratio_block():
+    # aspect-ratio on a block with height:auto: 320x180 (16/9), 200x200 (1), 220x120 (content-box + padding 10)
+    im = _shot_html("<!DOCTYPE html><body style='margin:0'>"
+                    "<div style='width:320px;aspect-ratio:16/9;background:#c33'></div>"
+                    "<div style='width:200px;aspect-ratio:1;background:#3c3;margin-top:5px'></div>"
+                    "<div style='width:200px;aspect-ratio:2 / 1;padding:10px;background:#33c;margin-top:5px'></div>", 400, 600)
+    def col_h(x, y0, c):
+        y = y0
+        while y < 600 and im.getpixel((x, y)) == c:
+            y += 1
+        return y - y0
+    assert col_h(10, 0, (204, 51, 51)) == 180, "16/9 box height"
+    assert col_h(10, 185, (51, 204, 51)) == 200, "1/1 box height"
+    assert col_h(10, 390, (51, 51, 204)) == 120, "2/1 content-box + padding"
+    print("[PASS] css: aspect-ratio on block boxes")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -874,4 +903,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_css_aspect_ratio_block()
     print("=== ALL TESTS PASSED ===")
