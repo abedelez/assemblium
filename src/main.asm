@@ -24,9 +24,11 @@ extern http_fetch, http_fetch_batch_same_origin, http_fetch_parallel, http_respo
 extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_headers
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
-extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
+extern browser_submit_form, arena_alloc, dom_get_text_content
+extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector, dom_toggle_checked
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
+extern g_click_prevented
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
@@ -255,6 +257,10 @@ str_img_png:    db "image/png"
 str_img_jpeg:   db "image/jpeg"
 str_max_width:  db "max-width"
 str_submit:     db "submit"
+str_checkbox:   db "checkbox"
+str_radio:      db "radio"
+str_button:     db "button"
+str_reset:      db "reset"
 str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
@@ -374,8 +380,7 @@ section .text
 global _start
 %endif
 global assemblium_main
-global browser_navigate
-global browser_submit_form
+global browser_navigate, browser_navigate_ex
 
 %ifidn __OUTPUT_FORMAT__, elf64
 ; ============================================================================
@@ -4304,229 +4309,6 @@ tab_close:
     ret
 
 ; ============================================================================
-; browser_submit_form(rdi=state_ptr, rsi=trigger_node_idx) -> rax
-; ============================================================================
-browser_submit_form:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 4096
-    mov rbx, rdi
-    lea r12, [rbx + BS_DOC]
-    mov r13d, esi
-
-.find_form:
-    cmp r13d, 0
-    jl .no_form
-    mov rax, r13
-    shl rax, 7
-    add rax, [r12 + DOC_NODES_PTR]
-    cmp dword [rax + NODE_TAG_ID], TAG_FORM
-    je .found_form
-    mov r13d, [rax + NODE_PARENT]
-    jmp .find_form
-
-.found_form:
-    xor r14d, r14d
-    xor r15d, r15d
-.scan_inputs:
-    cmp r15d, [r12 + DOC_NODE_COUNT]
-    jae .inputs_done
-    mov rax, r15
-    shl rax, 7
-    add rax, [r12 + DOC_NODES_PTR]
-    cmp dword [rax + NODE_TYPE], NODE_ELEMENT
-    jne .next_in
-    cmp dword [rax + NODE_TAG_ID], TAG_INPUT
-    jne .next_in
-    mov ecx, [rax + NODE_PARENT]
-.anc_loop:
-    cmp ecx, 0
-    jl .next_in
-    cmp ecx, r13d
-    je .is_desc
-    mov rdx, rcx
-    shl rdx, 7
-    add rdx, [r12 + DOC_NODES_PTR]
-    mov ecx, [rdx + NODE_PARENT]
-    jmp .anc_loop
-
-.is_desc:
-    push rax
-    mov rdi, r12
-    mov esi, r15d
-    lea rdx, [rel attr_type]
-    mov ecx, 4
-    lea r8, [rsp + 8 + 3072]
-    lea r9, [rsp + 8 + 3080]
-    call dom_get_attr
-    pop rdx
-    test rax, rax
-    jz .get_name
-    push rdx
-    mov rdi, [rsp + 8 + 3072]
-    mov rsi, [rsp + 8 + 3080]
-    lea rdx, [rel str_submit]
-    mov ecx, 6
-    call str_eq_ci
-    pop rdx
-    test rax, rax
-    jnz .next_in
-
-.get_name:
-    push rdx
-    mov rdi, r12
-    mov esi, r15d
-    lea rdx, [rel attr_name]
-    mov ecx, 4
-    lea r8, [rsp + 8 + 3072]
-    lea r9, [rsp + 8 + 3080]
-    call dom_get_attr
-    pop rdx
-    test rax, rax
-    jz .next_in
-    cmp qword [rsp + 3080], 0
-    je .next_in
-
-    test r14d, r14d
-    jz .enc_name
-    cmp r14d, 2000
-    jae .inputs_done
-    mov byte [rsp + r14], '&'
-    inc r14d
-.enc_name:
-    push rdx
-    mov rdi, [rsp + 8 + 3072]
-    mov rsi, [rsp + 8 + 3080]
-    lea rdx, [rsp + 8 + r14]
-    mov rcx, 2000
-    sub rcx, r14
-    call url_encode
-    pop rdx
-    add r14d, eax
-    cmp r14d, 2000
-    jae .inputs_done
-    mov byte [rsp + r14], '='
-    inc r14d
-
-    mov rdi, [rdx + NODE_INPUT_BUF]
-    test rdi, rdi
-    jz .val_from_attr
-    mov esi, [rdx + NODE_INPUT_LEN]
-    jmp .enc_val
-.val_from_attr:
-    mov rdi, r12
-    mov esi, r15d
-    lea rdx, [rel attr_value]
-    mov ecx, 5
-    lea r8, [rsp + 3072]
-    lea r9, [rsp + 3080]
-    call dom_get_attr
-    test rax, rax
-    jz .next_in
-    mov rdi, [rsp + 3072]
-    mov rsi, [rsp + 3080]
-.enc_val:
-    lea rdx, [rsp + r14]
-    mov rcx, 2040
-    sub rcx, r14
-    call url_encode
-    add r14d, eax
-
-.next_in:
-    inc r15d
-    jmp .scan_inputs
-
-.inputs_done:
-    mov byte [rsp + r14], 0
-
-    mov rdi, r12
-    mov esi, r13d
-    lea rdx, [rel attr_action]
-    mov ecx, 6
-    lea r8, [rsp + 3072]
-    lea r9, [rsp + 3080]
-    call dom_get_attr
-    test rax, rax
-    jnz .have_action
-    lea rsi, [rsp + 3072]
-    xor edx, edx
-    jmp .resolve_action
-.have_action:
-    mov rsi, [rsp + 3072]
-    mov rdx, [rsp + 3080]
-.resolve_action:
-    lea rdi, [rbx + BS_CUR_URL]
-    lea rcx, [rsp + 2048]
-    mov r8d, URL_MAX_LEN
-    call url_resolve
-    mov r15, rax
-
-    mov rdi, r12
-    mov esi, r13d
-    lea rdx, [rel attr_method]
-    mov ecx, 6
-    lea r8, [rsp + 3072]
-    lea r9, [rsp + 3080]
-    call dom_get_attr
-    test rax, rax
-    jz .do_get
-    mov rdi, [rsp + 3072]
-    mov rsi, [rsp + 3080]
-    lea rdx, [rel str_post]
-    mov ecx, 4
-    call str_eq_ci
-    test rax, rax
-    jz .do_get
-
-    sub rsp, 16
-    mov qword [rsp], 1
-    mov rdi, rbx
-    lea rsi, [rsp + 16 + 2048]
-    mov rdx, r15
-    mov ecx, HTTP_POST
-    lea r8, [rsp + 16]
-    mov r9d, r14d
-    call browser_navigate_ex
-    add rsp, 16
-    jmp .done
-
-.do_get:
-    test r14d, r14d
-    jz .nav_get
-    mov byte [rsp + 2048 + r15], '?'
-    inc r15
-    mov rcx, URL_MAX_LEN - 1
-    sub rcx, r15
-    cmp r14, rcx
-    cmova r14, rcx
-    lea rdi, [rsp + 2048 + r15]
-    mov rsi, rsp
-    mov rdx, r14
-    call mem_copy
-    add r15, r14
-    mov byte [rsp + 2048 + r15], 0
-.nav_get:
-    mov rdi, rbx
-    lea rsi, [rsp + 2048]
-    mov rdx, r15
-    call browser_navigate
-    jmp .done
-
-.no_form:
-    xor eax, eax
-.done:
-    add rsp, 4096
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; ============================================================================
 ; History helpers
 ; ============================================================================
 history_push:
@@ -4906,6 +4688,47 @@ gui_handle_event:
     mov dword [r12 + BS_URL_FOCUSED], 0
     mov [r12 + BS_FOCUSED_NODE], r13d
     mov dword [r12 + BS_NEEDS_REPAINT], 1
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_checkbox]
+    mov ecx, 8
+    call gui_type_is
+    test eax, eax
+    jnz .click_check
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_radio]
+    mov ecx, 5
+    call gui_type_is
+    test eax, eax
+    jz .cont
+.click_check:
+    ; checkbox/radio: click event first; the toggle is the default action
+    mov dword [r12 + BS_FOCUSED_NODE], -1
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    call js_trigger_click
+    test rax, rax
+    jz .chk_toggle
+    cmp dword [rel g_click_prevented], 0
+    jne .chk_after
+.chk_toggle:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    call dom_toggle_checked
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 1
+.chk_after:
+    lea rdi, [r12 + BS_DOC]
+    call js_vm_get_jit_used
+    mov [r12 + BS_JIT_USED], eax
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .cont
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
 .click_button:
@@ -4929,8 +4752,24 @@ gui_handle_event:
     call gui_update_title
 .btn_repaint:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
 .try_form_submit:
+    cmp dword [rel g_click_prevented], 0    ; preventDefault: no submit
+    jne .cont
+    ; type=button and type=reset do not submit
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_button]
+    mov ecx, 6
+    call gui_type_is
+    test eax, eax
+    jnz .cont
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel str_reset]
+    mov ecx, 5
+    call gui_type_is
+    test eax, eax
+    jnz .cont
     mov rdi, r12
     mov esi, r13d
     call browser_submit_form
@@ -4944,6 +4783,8 @@ gui_handle_event:
     call js_trigger_click
     test rax, rax
     jz .follow_href
+    cmp dword [rel g_click_prevented], 0    ; no preventDefault: the link default action runs
+    je .follow_href
     cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
     je .cont
     lea rdi, [r12 + BS_DOC]
@@ -5210,6 +5051,46 @@ gui_handle_event:
     jl .chk_js_keydown
     cmp eax, UIKEY_ESCAPE
     je .unfocus_all
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    cmp dword [rdx + NODE_TAG_ID], TAG_TEXTAREA
+    jne .in_not_ta
+    ; textarea: edit the same 256-byte buffer as <input>, filled from its text on first key; Enter adds a line break
+    cmp qword [rdx + NODE_INPUT_BUF], 0
+    jne .ta_ready
+    sub rsp, 16
+    mov [rsp], eax
+    lea rdi, [r12 + BS_DOC + DOC_ARENA]
+    mov esi, 256
+    call arena_alloc
+    test rax, rax
+    jz .ta_nobuf
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    mov [rdx + NODE_INPUT_BUF], rax
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    mov rdx, rax
+    mov ecx, 250
+    call dom_get_text_content
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    mov [rdx + NODE_INPUT_LEN], eax
+    mov eax, [rsp]
+    add rsp, 16
+    jmp .ta_ready
+.ta_nobuf:
+    add rsp, 16
+    jmp .cont
+.ta_ready:
+    cmp eax, UIKEY_ENTER
+    jne .in_edit
+    mov eax, 10
+    jmp .in_edit_buf
+.in_not_ta:
     cmp eax, UIKEY_ENTER
     jne .in_edit
     mov rdi, r12
@@ -5220,6 +5101,7 @@ gui_handle_event:
     mov rdx, r13
     shl rdx, 7
     add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+.in_edit_buf:
     mov r8, [rdx + NODE_INPUT_BUF]
     test r8, r8
     jz .chk_js_keydown
@@ -5236,10 +5118,13 @@ gui_handle_event:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 .in_char:
+    cmp eax, 10
+    je .in_ins
     cmp eax, 32
     jl .cont
     cmp eax, 126
     jg .cont
+.in_ins:
     mov r9d, [rdx + NODE_INPUT_LEN]
     cmp r9d, 250
     jae .cont
@@ -5330,6 +5215,33 @@ gui_handle_event:
     ret
 .quit:
     mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_type_is(rdi=doc, esi=node, rdx=literal, ecx=len) -> eax=1 if the type attribute equals it (ignoring case)
+gui_type_is:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 16
+    mov rbx, rdx
+    mov r12d, ecx
+    lea rdx, [rel attr_type]
+    mov ecx, 4
+    mov r8, rsp
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .gti_out
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov rdx, rbx
+    mov ecx, r12d
+    call str_eq_ci
+.gti_out:
+    add rsp, 16
     pop r13
     pop r12
     pop rbx

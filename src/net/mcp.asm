@@ -31,7 +31,7 @@ extern cli_render_markdown, cli_render_links
 extern fb_resize, layout_build, layout_paint
 extern png_encode, base64_encode
 extern js_eval, js_trigger_click, js_tick_timers, js_dispatch_key, css_apply_document
-extern dom_get_attr, dom_set_attr, dom_get_text_content, dom_query_selector
+extern dom_get_attr, dom_set_attr, dom_toggle_checked, dom_get_text_content, dom_query_selector
 extern a11y_build, a11y_format_text, a11y_lookup_ref, a11y_paint_som
 
 section .rodata
@@ -1888,7 +1888,7 @@ mcp_dispatch_line:
 .clk_toggle:
     lea rdi, [r12 + BS_DOC]
     mov esi, r14d
-    call mcp_toggle_checked
+    call dom_toggle_checked
     lea rdi, [r12 + BS_DOC]
     mov esi, r14d
     call js_trigger_click
@@ -2905,59 +2905,6 @@ mcp_resolve_target:
     mov eax, -1
 .done:
     add rsp, 24
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; mcp_toggle_checked(rdi=doc_ptr, esi=node_idx)
-; Unlinks "checked" attribute if present, else adds checked="true".
-mcp_toggle_checked:
-    push rbx
-    push r12
-    push r13
-    push r14
-    sub rsp, 8
-    mov rbx, rdi                ; doc
-    mov r12d, esi               ; node_idx
-    mov rax, [rbx + DOC_NODES_PTR]
-    movsxd rcx, r12d
-    shl rcx, 7
-    lea r13, [rax + rcx + NODE_FIRST_ATTR] ; prev_ptr = &node->first_attr
-.lp:
-    mov r14d, [r13]
-    test r14d, r14d
-    js .add_checked
-    mov rax, [rbx + DOC_ATTRS_PTR]
-    movsxd rcx, r14d
-    shl rcx, 5
-    add rax, rcx
-    push rax
-    mov rdi, [rax + ATTR_NAME_PTR]
-    mov esi, [rax + ATTR_NAME_LEN]
-    lea rdx, [rel a_checked]
-    mov ecx, 7
-    call str_eq_ci
-    pop rcx
-    test eax, eax
-    jnz .unlink
-    lea r13, [rcx + ATTR_NEXT]
-    jmp .lp
-.unlink:
-    mov eax, [rcx + ATTR_NEXT]
-    mov [r13], eax
-    jmp .done
-.add_checked:
-    mov rdi, rbx
-    mov esi, r12d
-    lea rdx, [rel a_checked]
-    mov ecx, 7
-    lea r8, [rel a_checked]
-    mov r9d, 7
-    call dom_set_attr
-.done:
-    add rsp, 8
     pop r14
     pop r13
     pop r12
