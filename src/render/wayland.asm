@@ -28,10 +28,11 @@
 
 extern sys_socket, sys_connect, sys_close, sys_poll, sys_stat
 extern sys_sendmsg, sys_recvmsg, sys_mmap, sys_munmap
-extern sys_write_all
+extern sys_write_all, sys_read_full, sys_lseek, sys_nanosleep, sys_now_us
 extern ipc_create_memfd
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_ncmp
+extern clipboard_local_get
 
 ; ============================================================================
 ; WlState Struct (96 bytes exact — fits cleanly inside X11_SIZE / BS_X11)
@@ -63,6 +64,7 @@ extern str_len, str_ncmp
 %define WLG_SEAT            0x08
 %define WLG_POINTER         0x10
 %define WLG_KEYBOARD        0x20
+%define WLG_DATA_DEVICE_MGR 0x40
 
 ; Fixed Wayland Client Object IDs
 %define WL_ID_DISPLAY       1
@@ -79,6 +81,8 @@ extern str_len, str_ncmp
 %define WL_ID_BUFFER        12
 %define WL_ID_POINTER       13
 %define WL_ID_KEYBOARD      14
+%define WL_ID_DATA_MGR      15
+%define WL_ID_DATA_DEVICE   16
 
 %define WL_RX_CAP           4096
 %define MSG_NOSIGNAL        0x4000
@@ -102,6 +106,10 @@ iface_compositor:   db "wl_compositor", 0
 iface_shm:          db "wl_shm", 0
 iface_xdg_wm_base:  db "xdg_wm_base", 0
 iface_seat:         db "wl_seat", 0
+iface_data_mgr:     db "wl_data_device_manager", 0
+mime_utf8:          db "text/plain;charset=utf-8", 0
+mime_plain:         db "text/plain", 0
+mime_utf8_string:   db "UTF8_STRING", 0
 
 ; Linux evdev keycode -> lowercase ASCII (keycodes 0..57)
 evdev_lower:
@@ -117,9 +125,22 @@ evdev_upper:
     db 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z', 'X', 'C', 'V'
     db 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' '
 
+section .bss
+align 4
+g_wl_fd:            resd 1
+g_wl_serial:        resd 1
+g_wl_owns:          resd 1
+g_wl_offer_id:      resd 1
+g_wl_offer_mask:    resd 1
+g_wl_src_id:        resd 1
+g_wl_next_id:       resd 1
+g_wl_rx_fd:         resd 1
+g_wl_data_ready:    resd 1
+
 section .text
 
 global wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_close
+global wl_clipboard_set, wl_clipboard_get
 
 ; ============================================================================
 ; Internal helper: wl_find_env(rdi=envp, rsi=key_cstr, rdx=key_len) -> rax = val_ptr or 0
@@ -506,7 +527,7 @@ wl_recv_more:
 
     add [rbx + WL_RX_LEN], eax
 
-    ; Close any received SCM_RIGHTS fd (e.g. wl_keyboard keymap fd)
+    ; Stash any received SCM_RIGHTS fd (keymap fd or clipboard source fd).
     mov rcx, [rsp + 56]
     cmp rcx, CMSG_LEN_FD
     jb .done
@@ -518,8 +539,15 @@ wl_recv_more:
     test edi, edi
     js .done
     push rax
+    push rdi
+    mov edi, [rel g_wl_rx_fd]
+    test edi, edi
+    js .no_prev_fd
     call sys_close
+.no_prev_fd:
+    pop rdi
     pop rax
+    mov [rel g_wl_rx_fd], edi
     jmp .done
 
 .err:
@@ -574,6 +602,24 @@ wl_dispatch_one:
 
 .do_dispatch:
     and r15d, 0xFFFF            ; opcode
+
+    ; --- Dynamic data source / offer objects ---
+    mov eax, [rel g_wl_src_id]
+    test eax, eax
+    jz .chk_dyn_offer
+    cmp r14d, eax
+    je .handle_data_source
+.chk_dyn_offer:
+    mov eax, [rel g_wl_offer_id]
+    test eax, eax
+    jz .chk_data_objs
+    cmp r14d, eax
+    je .handle_data_offer
+.chk_data_objs:
+    cmp r14d, WL_ID_DATA_MGR
+    je .handled
+    cmp r14d, WL_ID_DATA_DEVICE
+    je .chk_data_device
 
     ; --- wl_registry (id=2), op 0 = global(name, iface, version) ---
     cmp r14d, WL_ID_REGISTRY
@@ -671,7 +717,7 @@ wl_dispatch_one:
 
 .chk_g_seat:
     cmp dword [r13 + 12], 8     ; "wl_seat\0"
-    jne .handled
+    jne .chk_g_data_mgr
     push r10
     push r11
     mov rdi, r11
@@ -681,7 +727,7 @@ wl_dispatch_one:
     pop r11
     pop r10
     test rax, rax
-    jnz .handled
+    jnz .chk_g_data_mgr
     mov ecx, r10d
     cmp ecx, 5
     jbe .vs_ok
@@ -693,6 +739,28 @@ wl_dispatch_one:
     mov r8d, WL_ID_SEAT
     call wl_send_bind
     or dword [rbx + WL_GLOBALS_MASK], WLG_SEAT
+    jmp .handled
+
+.chk_g_data_mgr:
+    cmp dword [r13 + 12], 23    ; "wl_data_device_manager\0"
+    jne .handled
+    push r10
+    push r11
+    mov rdi, r11
+    lea rsi, [rel iface_data_mgr]
+    mov edx, 23
+    call str_ncmp
+    pop r11
+    pop r10
+    test rax, rax
+    jnz .handled
+    mov rdi, rbx
+    mov esi, [r13 + 8]
+    lea rdx, [rel iface_data_mgr]
+    mov ecx, 1
+    mov r8d, WL_ID_DATA_MGR
+    call wl_send_bind
+    or dword [rbx + WL_GLOBALS_MASK], WLG_DATA_DEVICE_MGR
     jmp .handled
 
     ; --- wl_callback (id=10), op 0 = done ---
@@ -863,6 +931,8 @@ wl_dispatch_one:
 .ptr_enter:
     cmp edx, 24
     jb .handled
+    mov eax, [r13 + 8]
+    mov [rel g_wl_serial], eax
     mov eax, [r13 + 16]
     sar eax, 8
     mov [rbx + WL_PTR_X], eax
@@ -896,8 +966,8 @@ wl_dispatch_one:
 .ptr_button:
     cmp edx, 24
     jb .handled
-    cmp dword [r13 + 20], 1     ; state == WL_POINTER_BUTTON_STATE_PRESSED
-    jne .handled
+    mov eax, [r13 + 8]
+    mov [rel g_wl_serial], eax
     test r12, r12
     jz .handled
     mov eax, [r13 + 16]         ; linux evdev button code
@@ -917,7 +987,13 @@ wl_dispatch_one:
     mov esi, EV_SIZE
     call mem_zero
     pop rcx
+    cmp dword [r13 + 20], 0     ; state == released
+    je .btn_release
     mov dword [r12 + EV_TYPE], EV_MOUSE_DOWN
+    jmp .btn_fill
+.btn_release:
+    mov dword [r12 + EV_TYPE], EV_MOUSE_UP
+.btn_fill:
     mov [r12 + EV_BUTTON], ecx
     mov eax, [rbx + WL_PTR_X]
     mov [r12 + EV_X], eax
@@ -958,12 +1034,18 @@ wl_dispatch_one:
 .chk_keyboard:
     cmp r14d, WL_ID_KEYBOARD
     jne .handled
+    cmp r15d, 0                 ; keymap(format, fd, size)
+    je .kbd_keymap
+    cmp r15d, 1                 ; enter(serial, surface, keys)
+    je .kbd_enter
     cmp r15d, 4                 ; modifiers(serial, depressed, latched, locked, group)
     je .kbd_mods
     cmp r15d, 3                 ; key(serial, time, key, state)
     jne .handled
     cmp edx, 24
     jb .handled
+    mov eax, [r13 + 8]
+    mov [rel g_wl_serial], eax
     cmp dword [r13 + 20], 1     ; state == pressed
     jne .handled
     test r12, r12
@@ -999,6 +1081,8 @@ wl_dispatch_one:
     je .k_end
     cmp eax, 111
     je .k_del
+    cmp eax, 110
+    je .k_insert
     cmp eax, 88
     je .k_f12
 
@@ -1040,6 +1124,8 @@ wl_dispatch_one:
           jmp .k_emit
 .k_del:   mov eax, UIKEY_DELETE
           jmp .k_emit
+.k_insert: mov eax, UIKEY_INSERT
+          jmp .k_emit
 .k_f12:   mov eax, UIKEY_F12
 
 .k_emit:
@@ -1073,6 +1159,129 @@ wl_dispatch_one:
     or ecx, MOD_ALT
 .km_store:
     mov [rbx + WL_MODS], ecx
+    jmp .handled
+
+.kbd_keymap:
+    mov edi, [rel g_wl_rx_fd]
+    test edi, edi
+    js .handled
+    call sys_close
+    mov dword [rel g_wl_rx_fd], -1
+    jmp .handled
+
+.kbd_enter:
+    cmp edx, 16
+    jb .handled
+    mov eax, [r13 + 8]
+    mov [rel g_wl_serial], eax
+    jmp .handled
+
+; --- wl_data_device events ---
+.chk_data_device:
+    cmp r15d, 0                 ; data_offer(new_id)
+    je .dd_offer
+    cmp r15d, 5                 ; selection(offer id / null)
+    je .dd_selection
+    jmp .handled
+.dd_offer:
+    cmp edx, 12
+    jb .handled
+    mov eax, [r13 + 8]
+    mov [rel g_wl_offer_id], eax
+    mov dword [rel g_wl_offer_mask], 0
+    jmp .handled
+.dd_selection:
+    cmp edx, 12
+    jb .handled
+    mov dword [rel g_wl_owns], 0
+    mov eax, [r13 + 8]
+    test eax, eax
+    jz .dd_sel_clear
+    mov [rel g_wl_offer_id], eax
+    jmp .handled
+.dd_sel_clear:
+    mov dword [rel g_wl_offer_id], 0
+    mov dword [rel g_wl_offer_mask], 0
+    jmp .handled
+
+; --- wl_data_offer events (op 0 = offer(mime)) ---
+.handle_data_offer:
+    cmp r15d, 0
+    jne .handled
+    cmp edx, 16
+    jb .handled
+    mov eax, [r13 + 8]          ; wire string length incl NUL
+    test eax, eax
+    jz .handled
+    dec eax
+    lea rdi, [r13 + 12]
+    cmp eax, 24
+    jne .do_chk_plain
+    lea rsi, [rel mime_utf8]
+    mov edx, 24
+    call str_ncmp
+    test rax, rax
+    jnz .handled
+    or dword [rel g_wl_offer_mask], 1
+    jmp .handled
+.do_chk_plain:
+    cmp eax, 10
+    jne .do_chk_u8s
+    lea rsi, [rel mime_plain]
+    mov edx, 10
+    call str_ncmp
+    test rax, rax
+    jnz .handled
+    or dword [rel g_wl_offer_mask], 2
+    jmp .handled
+.do_chk_u8s:
+    cmp eax, 11
+    jne .handled
+    lea rsi, [rel mime_utf8_string]
+    mov edx, 11
+    call str_ncmp
+    test rax, rax
+    jnz .handled
+    or dword [rel g_wl_offer_mask], 4
+    jmp .handled
+
+; --- our wl_data_source events ---
+.handle_data_source:
+    cmp r15d, 1                 ; send(mime, fd)
+    je .ds_send
+    cmp r15d, 2                 ; cancelled()
+    je .ds_cancelled
+    jmp .handled
+.ds_send:
+    mov r14d, [rel g_wl_rx_fd]
+    test r14d, r14d
+    js .handled
+    xor edi, edi
+    call clipboard_local_get    ; rax=ptr, edx=len
+    mov dword [rel g_wl_rx_fd], -1
+    test edx, edx
+    jle .ds_close
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, edx
+    call sys_write_all
+.ds_close:
+    mov edi, r14d
+    call sys_close
+    jmp .handled
+.ds_cancelled:
+    mov r14d, [rel g_wl_src_id]
+    test r14d, r14d
+    jz .handled
+    mov dword [rel g_wl_src_id], 0
+    mov dword [rel g_wl_owns], 0
+    mov dword [rsp + 0], r14d
+    mov dword [rsp + 4], (8 << 16) | 1  ; wl_data_source.destroy
+    mov edi, [rel g_wl_fd]
+    mov rsi, rsp
+    mov edx, 8
+    mov ecx, -1
+    call wl_send_raw
     jmp .handled
 
 .bad_msg:
@@ -1150,6 +1359,15 @@ wl_connect:
     call mem_zero
     mov dword [rbx + WL_FD], -1
     mov dword [rbx + WL_MEMFD], -1
+    mov dword [rel g_wl_fd], -1
+    mov dword [rel g_wl_rx_fd], -1
+    mov dword [rel g_wl_serial], 0
+    mov dword [rel g_wl_owns], 0
+    mov dword [rel g_wl_offer_id], 0
+    mov dword [rel g_wl_offer_mask], 0
+    mov dword [rel g_wl_src_id], 0
+    mov dword [rel g_wl_next_id], 100
+    mov dword [rel g_wl_data_ready], 0
 
     test r12d, r12d
     jg .w_ok
@@ -1184,6 +1402,7 @@ wl_connect:
     test rax, rax
     js .fail
     mov [rbx + WL_FD], eax
+    mov [rel g_wl_fd], eax
 
     mov edi, eax
     lea rsi, [rbp - 160]
@@ -1254,6 +1473,25 @@ wl_connect:
     and eax, (WLG_COMPOSITOR | WLG_SHM)
     cmp eax, (WLG_COMPOSITOR | WLG_SHM)
     jne .fail
+
+    ; Create wl_data_device(16) if data manager + seat are available
+    test dword [rbx + WL_GLOBALS_MASK], WLG_DATA_DEVICE_MGR
+    jz .no_data_device
+    test dword [rbx + WL_GLOBALS_MASK], WLG_SEAT
+    jz .no_data_device
+    mov dword [r14 + 0], WL_ID_DATA_MGR
+    mov dword [r14 + 4], (16 << 16) | 1     ; op 1 = get_data_device
+    mov dword [r14 + 8], WL_ID_DATA_DEVICE
+    mov dword [r14 + 12], WL_ID_SEAT
+    mov edi, [rbx + WL_FD]
+    mov rsi, r14
+    mov edx, 16
+    mov ecx, -1
+    call wl_send_raw
+    test rax, rax
+    js .fail
+    mov dword [rel g_wl_data_ready], 1
+.no_data_device:
 
     ; 6. wl_compositor(3).create_surface(id=7) [op 0]
     mov dword [r14 + 0], WL_ID_COMPOSITOR
@@ -1683,6 +1921,308 @@ wl_poll_event:
     ret
 
 ; ============================================================================
+; Internal helper: wl_send_str_req(edi=obj, esi=op, rdx=str, ecx=len, r8d=fd_or_-1)
+; Sends a Wayland request carrying one string argument (plus optional fd).
+; ============================================================================
+wl_send_str_req:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+
+    mov ebx, edi                ; obj id
+    mov r12d, esi               ; opcode
+    mov r13, rdx                ; str ptr
+    mov r14d, ecx               ; str len (without NUL)
+    mov r15d, r8d               ; fd or -1
+
+    lea eax, [r14d + 1]         ; wire string len incl NUL
+    lea ecx, [eax + 3]
+    and ecx, ~3                 ; padded len
+    lea edx, [ecx + 12]         ; total msg size
+
+    mov dword [rsp + 0], ebx
+    mov eax, edx
+    shl eax, 16
+    or eax, r12d
+    mov [rsp + 4], eax
+    lea eax, [r14d + 1]
+    mov [rsp + 8], eax
+
+    mov [rsp + 60], edx         ; save total msg size
+    lea rdi, [rsp + 12]
+    mov esi, 44
+    call mem_zero
+    lea rdi, [rsp + 12]
+    mov rsi, r13
+    mov edx, r14d
+    call mem_copy
+
+    mov edx, [rsp + 60]
+    mov edi, [rel g_wl_fd]
+    mov rsi, rsp
+    mov ecx, r15d
+    call wl_send_raw
+
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; wl_clipboard_set(edi=which, rsi=ptr, edx=len) -> eax=0
+; Publishes local clipboard text as the Wayland selection (CLIPBOARD only).
+; ============================================================================
+wl_clipboard_set:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+
+    cmp edi, 0
+    jne .done
+    cmp dword [rel g_wl_fd], 0
+    jl .done
+    cmp dword [rel g_wl_data_ready], 0
+    je .done
+
+    mov r15d, [rel g_wl_next_id]
+    lea eax, [r15d + 1]
+    mov [rel g_wl_next_id], eax
+    mov r14d, [rel g_wl_src_id] ; old source
+
+    ; manager.create_data_source(new_id=r15)
+    mov dword [rsp + 0], WL_ID_DATA_MGR
+    mov dword [rsp + 4], (12 << 16) | 0
+    mov [rsp + 8], r15d
+    mov edi, [rel g_wl_fd]
+    mov rsi, rsp
+    mov edx, 12
+    mov ecx, -1
+    call wl_send_raw
+    test rax, rax
+    js .done
+
+    ; Offer MIME types
+    mov edi, r15d
+    xor esi, esi
+    lea rdx, [rel mime_utf8]
+    mov ecx, 24
+    mov r8d, -1
+    call wl_send_str_req
+    mov edi, r15d
+    xor esi, esi
+    lea rdx, [rel mime_plain]
+    mov ecx, 10
+    mov r8d, -1
+    call wl_send_str_req
+    mov edi, r15d
+    xor esi, esi
+    lea rdx, [rel mime_utf8_string]
+    mov ecx, 11
+    mov r8d, -1
+    call wl_send_str_req
+
+    ; data_device.set_selection(source, serial)
+    mov dword [rsp + 0], WL_ID_DATA_DEVICE
+    mov dword [rsp + 4], (16 << 16) | 1
+    mov [rsp + 8], r15d
+    mov eax, [rel g_wl_serial]
+    mov [rsp + 12], eax
+    mov edi, [rel g_wl_fd]
+    mov rsi, rsp
+    mov edx, 16
+    mov ecx, -1
+    call wl_send_raw
+    test rax, rax
+    js .done
+
+    mov [rel g_wl_src_id], r15d
+    mov dword [rel g_wl_owns], 1
+
+    ; Destroy previous source if any
+    test r14d, r14d
+    jz .done
+    mov dword [rsp + 0], r14d
+    mov dword [rsp + 4], (8 << 16) | 1      ; destroy
+    mov edi, [rel g_wl_fd]
+    mov rsi, rsp
+    mov edx, 8
+    mov ecx, -1
+    call wl_send_raw
+
+.done:
+    xor eax, eax
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; wl_clipboard_get(edi=which, rsi=out, edx=cap) -> eax=len, -1 none/err, -2 self-owned
+; Requests selection data into a memfd and waits up to ~250ms for the source.
+; ============================================================================
+wl_clipboard_get:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [rsp+0..15]=timespec, [rsp+16..]=temp mime ptr
+
+    mov ebx, edi
+    mov r12, rsi                ; out
+    mov r13d, edx               ; cap
+    cmp ebx, 0
+    jne .fail
+    cmp dword [rel g_wl_fd], 0
+    jl .fail
+    cmp dword [rel g_wl_owns], 0
+    jne .self_owned
+    mov eax, [rel g_wl_offer_id]
+    test eax, eax
+    jz .fail
+    cmp dword [rel g_wl_offer_mask], 0
+    je .fail
+    test r12, r12
+    jz .fail
+    test r13d, r13d
+    jle .fail
+    cmp r13d, 16384
+    jbe .cap_ok
+    mov r13d, 16384
+.cap_ok:
+    ; Choose MIME type
+    test dword [rel g_wl_offer_mask], 1
+    jz .try_plain
+    lea r14, [rel mime_utf8]
+    mov r15d, 24
+    jmp .have_mime
+.try_plain:
+    test dword [rel g_wl_offer_mask], 2
+    jz .try_u8s
+    lea r14, [rel mime_plain]
+    mov r15d, 10
+    jmp .have_mime
+.try_u8s:
+    lea r14, [rel mime_utf8_string]
+    mov r15d, 11
+.have_mime:
+    ; Create empty memfd to receive clipboard payload
+    lea rdi, [rel wl_memfd_name]
+    xor esi, esi
+    call ipc_create_memfd
+    test rax, rax
+    js .fail
+    mov [rsp + 16], eax         ; fd
+
+    ; data_offer.receive(mime, fd)
+    mov edi, [rel g_wl_offer_id]
+    mov esi, 1
+    mov rdx, r14
+    mov ecx, r15d
+    mov r8d, [rsp + 16]
+    call wl_send_str_req
+    test rax, rax
+    js .close_fail
+
+    ; Wait for data to appear (size stable > 0) up to 250ms
+    call sys_now_us
+    add rax, 250000
+    mov [rsp + 24], rax         ; deadline
+    mov dword [rsp + 32], -1    ; prev size
+    mov r14d, 0                 ; final size
+
+.wait_loop:
+    mov edi, [rsp + 16]
+    xor esi, esi
+    mov edx, 2                  ; SEEK_END
+    call sys_lseek
+    test rax, rax
+    jle .wait_sleep
+    mov r15d, eax               ; current size
+    cmp r15d, [rsp + 32]
+    jne .size_changed
+    mov r14d, r15d
+    jmp .wait_done
+.size_changed:
+    mov [rsp + 32], r15d
+.wait_sleep:
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 2000000 ; 2 ms
+    lea rdi, [rsp + 0]
+    xor esi, esi
+    call sys_nanosleep
+    call sys_now_us
+    cmp rax, [rsp + 24]
+    jb .wait_loop
+    mov edi, [rsp + 16]
+    xor esi, esi
+    mov edx, 2
+    call sys_lseek
+    test rax, rax
+    jle .wait_done
+    mov r14d, eax
+.wait_done:
+    test r14d, r14d
+    jle .close_fail
+
+    ; Seek to start and read min(size, cap)
+    mov edi, [rsp + 16]
+    xor esi, esi
+    xor edx, edx                ; SEEK_SET
+    call sys_lseek
+    mov eax, r14d
+    cmp eax, r13d
+    jbe .rd_len
+    mov eax, r13d
+.rd_len:
+    mov [rsp + 36], eax
+    mov edi, [rsp + 16]
+    mov rsi, r12
+    mov edx, eax
+    call sys_read_full
+    mov ecx, [rsp + 36]
+    test rax, rax
+    jle .close_fail
+    cmp rax, rcx
+    jbe .rd_ok
+    mov rax, rcx
+.rd_ok:
+    mov r14d, eax
+    mov edi, [rsp + 16]
+    call sys_close
+    mov eax, r14d
+    jmp .out
+
+.close_fail:
+    mov edi, [rsp + 16]
+    call sys_close
+.fail:
+    mov eax, -1
+    jmp .out
+.self_owned:
+    mov eax, -2
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; wl_close(rdi=wl_state_ptr)
 ; Destroys Wayland buffer/pool/surface, closes socket & memfd, unmaps SHM & rx buf.
 ; ============================================================================
@@ -1693,6 +2233,18 @@ wl_close:
     sub rsp, 32
 
     mov rbx, rdi
+    mov dword [rel g_wl_fd], -1
+    mov dword [rel g_wl_data_ready], 0
+    mov dword [rel g_wl_owns], 0
+    mov dword [rel g_wl_src_id], 0
+    mov dword [rel g_wl_offer_id], 0
+    mov dword [rel g_wl_offer_mask], 0
+    mov edi, [rel g_wl_rx_fd]
+    test edi, edi
+    js .rx_fd_done
+    call sys_close
+    mov dword [rel g_wl_rx_fd], -1
+.rx_fd_done:
     mov eax, [rbx + WL_FD]
     test eax, eax
     js .close_shm

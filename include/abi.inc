@@ -603,6 +603,8 @@
 %define EV_MOUSE_DOWN           4
 %define EV_MOUSE_MOVE           5
 %define EV_CLOSE                6
+%define EV_MOUSE_UP             7
+%define EV_CLIPBOARD            8
 
 %define MOD_SHIFT               1
 %define MOD_CTRL                2
@@ -622,6 +624,7 @@
 %define UIKEY_END               0x10C
 %define UIKEY_DELETE            0x10D
 %define UIKEY_F12               0x10E
+%define UIKEY_INSERT            0x10F
 
 ; ============================================================================
 ; Network Log Entry Struct (128 bytes each, stored in BS_NETLOG_PTR)
@@ -801,7 +804,53 @@
 %define BS_SELECT_PTR           4416    ; qword (--select CSS selector cstr)
 %define BS_WAIT_SEL_PTR         4424    ; qword (--wait-for CSS selector cstr)
 %define BS_A11Y_PTR             4432    ; qword (optional A11y state ptr)
-%define BS_SIZE                 4608
+; Text editing / selection state (extended fields at end of BrowserState)
+%define BS_URL_CURSOR           4608    ; dword URL caret byte offset
+%define BS_URL_ANCHOR           4612    ; dword URL selection anchor byte offset
+%define BS_FIND_CURSOR          4616    ; dword Find Bar caret byte offset
+%define BS_FIND_ANCHOR          4620    ; dword Find Bar selection anchor
+%define BS_INPUT_CURSOR         4624    ; dword focused <input> caret
+%define BS_INPUT_ANCHOR         4628    ; dword focused <input> selection anchor
+%define BS_CONSOLE_CURSOR       4632    ; dword DevTools Console caret
+%define BS_CONSOLE_ANCHOR       4636    ; dword DevTools Console anchor
+%define BS_STYLE_CURSOR         4640    ; dword DevTools CSS editor caret
+%define BS_STYLE_ANCHOR         4644    ; dword DevTools CSS editor anchor
+%define BS_SEL_FIELD            4648    ; dword active field id (TE_FIELD_*)
+%define BS_MOUSE_DRAG_FIELD     4652    ; dword field being drag-selected (0=none)
+%define BS_LAST_CLICK_US        4656    ; qword timestamp of previous click (us)
+%define BS_LAST_CLICK_X         4664    ; dword previous click x
+%define BS_LAST_CLICK_Y         4668    ; dword previous click y
+%define BS_CLICK_COUNT          4672    ; dword multi-click count (1..3)
+%define BS_URL_TEXT_X           4676    ; dword painted URL text origin x
+%define BS_URL_TEXT_Y           4680    ; dword painted URL text origin y
+%define BS_URL_SCROLL_PX        4684    ; dword URL horizontal scroll offset (px)
+%define BS_URL_AVAIL_W          4688    ; dword URL visible text width (px)
+%define BS_FIND_TEXT_X          4692    ; dword painted Find text origin x
+%define BS_FIND_TEXT_Y          4696    ; dword painted Find text origin y
+%define BS_FIND_SCROLL_PX       4700    ; dword Find horizontal scroll (px)
+%define BS_FIND_AVAIL_W         4704    ; dword Find visible text width (px)
+%define BS_INP_TEXT_X           4708    ; dword focused input text origin x
+%define BS_INP_TEXT_Y           4712    ; dword focused input text origin y
+%define BS_INP_SCROLL_PX        4716    ; dword input horizontal scroll (px)
+%define BS_INP_AVAIL_W          4720    ; dword input visible text width (px)
+%define BS_LAST_CLICK_FIELD     4724    ; dword previous click field id
+%define BS_CONSOLE_TEXT_X       4740    ; dword Console text origin x
+%define BS_CONSOLE_TEXT_Y       4744    ; dword Console text origin y
+%define BS_CONSOLE_SCROLL_PX    4748    ; dword Console horizontal scroll (px)
+%define BS_CONSOLE_AVAIL_W      4752    ; dword Console visible text width (px)
+%define BS_STYLE_TEXT_X         4756    ; dword CSS editor text origin x
+%define BS_STYLE_TEXT_Y         4760    ; dword CSS editor text origin y
+%define BS_STYLE_SCROLL_PX      4764    ; dword CSS editor horizontal scroll (px)
+%define BS_STYLE_AVAIL_W        4768    ; dword CSS editor visible text width (px)
+%define BS_SIZE                 4800
+
+; Text field identifiers (BS_SEL_FIELD / history / mouse drag)
+%define TE_FIELD_NONE           0
+%define TE_FIELD_URL            1
+%define TE_FIELD_FIND           2
+%define TE_FIELD_INPUT          3
+%define TE_FIELD_CONSOLE        4
+%define TE_FIELD_STYLE          5
 
 %define BS_BLOCK_IMG            0x01
 %define BS_BLOCK_FONT           0x02

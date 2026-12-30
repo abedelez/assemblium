@@ -16,7 +16,7 @@ extern g_sys_syscall_count, g_sys_sandbox_active
 extern g_mem_mmap_count, g_mem_mmap_bytes
 extern threads_get_count
 extern ttf_is_active, ttf_get_cache_stats
-extern layout_build
+extern layout_build, layout_draw_devtools_field
 extern iso_get_info, sys_getpid, sys_get_rss_kb
 
 ; ============================================================================
@@ -1687,24 +1687,20 @@ dt_paint_styles_pane:
     mov r8d, 28
     call fb_draw_rect_outline
 
-    ; Max visible chars in editor box
+    ; Placeholder when empty and unfocused; otherwise shared editable field renderer
+    cmp dword [rbx + BS_STYLE_EDIT_LEN], 0
+    jg .ed_draw_field
+    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
+    jne .ed_draw_field
     mov eax, r14d
     sub eax, 16
     sar eax, 3
     cmp eax, 4
     jl .sp_done
-    mov r15d, eax               ; max_chars
-
-    mov r8d, [rbx + BS_STYLE_EDIT_LEN]
-    test r8d, r8d
-    jg .ed_has_txt
-    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
-    jne .ed_caret_zero
-    ; Placeholder
     mov r8d, 35
-    cmp r8d, r15d
+    cmp r8d, eax
     jle .ph_ok
-    mov r8d, r15d
+    mov r8d, eax
 .ph_ok:
     mov rdi, r12
     mov esi, [rbp - 64]
@@ -1718,45 +1714,10 @@ dt_paint_styles_pane:
     add rsp, 16
     jmp .sp_done
 
-.ed_has_txt:
-    lea rcx, [rbx + BS_STYLE_EDIT_BUF]
-    cmp r8d, r15d
-    jle .el_ok
-    mov eax, r8d
-    sub eax, r15d
-    add rcx, rax
-    mov r8d, r15d
-.el_ok:
-    push r8
-    sub rsp, 8
-    mov rdi, r12
-    mov esi, [rbp - 64]
-    add esi, 16
-    lea edx, [r13d + 6]
-    mov r9d, DT_TEXT
-    sub rsp, 16
-    mov qword [rsp], LFLAG_MONO
-    call fb_draw_text
-    add rsp, 16
-    add rsp, 8
-    pop r8
-    jmp .ed_caret
-
-.ed_caret_zero:
-    xor r8d, r8d
-.ed_caret:
-    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
-    je .sp_done
-    mov rdi, r12
-    mov esi, r8d
-    shl esi, 3
-    add esi, [rbp - 64]
-    add esi, 16
-    lea edx, [r13d + 5]
-    mov ecx, 2
-    mov r8d, 18
-    mov r9d, DT_ACCENT
-    call fb_fill_rect
+.ed_draw_field:
+    mov rdi, rbx
+    mov esi, TE_FIELD_STYLE
+    call layout_draw_devtools_field
 
 .sp_done:
     add rsp, 216
@@ -2805,49 +2766,10 @@ dt_paint_console:
     call fb_draw_text
     add rsp, 16
 
-    ; Input string (tail-scrolled if wider than prompt bar)
-    mov eax, [r12 + FB_WIDTH]
-    sub eax, 44
-    sar eax, 3
-    cmp eax, 4
-    jge .imax_ok
-    mov eax, 4
-.imax_ok:
-    lea rsi, [rbx + BS_CONSOLE_IN]
-    mov r8d, [rbx + BS_CONSOLE_IN_LEN]
-    cmp r8d, eax
-    jle .ilen_ok
-    mov ecx, r8d
-    sub ecx, eax
-    add rsi, rcx
-    mov r8d, eax
-.ilen_ok:
-    mov r14d, r8d               ; visible input chars
-    test r8d, r8d
-    jle .draw_caret
-
-    mov rdi, r12
-    mov rcx, rsi
-    mov esi, 28
-    lea edx, [r13d + 8]
-    mov r9d, DT_TEXT
-    sub rsp, 16
-    mov qword [rsp], LFLAG_MONO
-    call fb_draw_text
-    add rsp, 16
-
-.draw_caret:
-    cmp dword [rbx + BS_CONSOLE_FOCUSED], 0
-    je .done
-    mov rdi, r12
-    mov esi, r14d
-    shl esi, 3
-    add esi, 28
-    lea edx, [r13d + 7]
-    mov ecx, 2
-    mov r8d, 18
-    mov r9d, DT_ACCENT
-    call fb_fill_rect
+    ; Editable console input via shared field renderer (selection, caret, scroll)
+    mov rdi, rbx
+    mov esi, TE_FIELD_CONSOLE
+    call layout_draw_devtools_field
 
 .done:
     add rsp, 72

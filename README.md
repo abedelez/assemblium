@@ -274,6 +274,26 @@ Every screenshot below was rendered directly by `./assemblium` (`v0.10.1`):
 
 ---
 
+## Chrome-Like Text Editing &amp; Clipboard
+
+The address/search bar, Find Bar, HTML `<input>` / `<textarea>`, and DevTools Console / CSS editor share one editable single-line field model (`src/ui/textedit.asm`, `src/ui/clipboard.asm`, `src/render/layout.asm`):
+
+| Keys | Action in a focused field |
+|---|---|
+| `Ctrl+A` | Select all text (also `Ctrl+L` focuses the address bar and selects the current URL) |
+| `Ctrl+C`, `Ctrl+Insert`, `Ctrl+Shift+C` | Copy selection (no selection = no-op); `Ctrl+Shift+C` runs the DOM picker only outside fields |
+| `Ctrl+X` | Cut selection to clipboard |
+| `Ctrl+V`, `Shift+Insert`, `Ctrl+Shift+V` | Paste clipboard text (UTF-8 supported, truncated at the field limit without splitting code points) |
+| `Left` / `Right` / `Home` / `End`, `Shift` + move, `Ctrl+Left` / `Ctrl+Right` | Move caret, extend selection, word movement |
+| `Backspace` / `Delete`, `Ctrl+Backspace` / `Ctrl+Delete` | Delete character / selection / word |
+| `Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z` | Undo / redo (32 steps per field) |
+| `Enter` | Address bar: normalize and navigate; Find Bar: next match (`Shift+Enter`: previous); `<input>`: submit form (`<textarea>` inserts a newline) |
+| `Escape` | Unfocus field (address bar restores the current page URL; Find Bar closes) |
+
+Mouse editing works in the address bar, Find Bar, and form fields: click to place the caret, drag to select, double-click a word, triple-click all; selection is highlighted and scrolls horizontally with the caret. On Linux/X11, selections publish to `PRIMARY` (middle-click pastes) and copies publish to `CLIPBOARD` via `SetSelectionOwner` with `UTF8_STRING`/`STRING` targets and a local fallback buffer. Wayland uses `wl_data_device` / `wl_data_source` with `text/plain;charset=utf-8` and `text/plain`. Windows and macOS clipboard providers are currently stubs; the internal fallback keeps copy/paste working.
+
+---
+
 ## Under the Hood
 
 ### Verify Zero Dependencies

@@ -94,7 +94,7 @@ extern sys_write, sys_exit_group
 
 ; Minimal stubs for modules intentionally omitted from the slim test link set
 global js_eval, js_vm_init, js_vm_free, js_vm_get_fn_info, g_js_jit_enabled
-global threads_get_count, layout_build, iso_get_info
+global threads_get_count, layout_build, iso_get_info, layout_draw_devtools_field
 
 section .data
 g_js_jit_enabled:   dd 1
@@ -187,6 +187,8 @@ threads_get_count:
     mov eax, 4
     ret
 layout_build:
+    ret
+layout_draw_devtools_field:
     ret
 iso_get_info:
     xor eax, eax

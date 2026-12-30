@@ -25,6 +25,7 @@ extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_h
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
+extern dom_get_text_content, arena_alloc
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
@@ -59,6 +60,15 @@ extern x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
 extern wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_close
 extern cdp_init, cdp_close, cdp_serve_once
 extern mcp_serve_loop
+extern te_utf8_prev, te_utf8_next, te_utf8_align
+extern te_word_left, te_word_right
+extern te_delete_sel, te_insert_text, te_backspace, te_delete
+extern te_hist_record, te_hist_undo, te_hist_redo, te_hist_clear_field
+extern clipboard_init, clipboard_set, clipboard_get
+extern clipboard_set_text, clipboard_get_text, clipboard_has_text
+extern clipboard_poll_event, clipboard_local_get
+extern fb_measure_text
+extern layout_item_geom, layout_draw_devtools_field
 
 %define SUBRES_MAX              96
 
@@ -356,6 +366,11 @@ g_opt_json:     resd 1
 g_opt_no_sbx:   resd 1
 g_opt_proxy_set:resd 1
 g_opt_pad_v10:  resd 1
+g_url_snap:     resb URL_MAX_LEN
+g_url_snap_len: resd 1
+g_click_field:  resd 1
+g_gui_clip_tmp: resb 16384
+g_gui_ins_buf:  resb 8
 
 ; Scratch arrays for subresource loading
 g_sub_resps:    resb (SUBRES_MAX * RESP_SIZE)
@@ -1607,6 +1622,10 @@ assemblium_main:
     test rax, rax
     js .x11_err
 
+    mov edi, [rel g_state + BS_DISPLAY_BACKEND]
+    call clipboard_init
+    lea rdi, [rel g_state]
+    call gui_refresh_url_snap
     call gui_update_title
     lea rdi, [rel g_state]
     call tab_sync_active_meta
@@ -2939,6 +2958,8 @@ browser_navigate_ex:
     call gui_update_title
 
 .done_ok:
+    mov rdi, rbx
+    call gui_on_navigate
     xor eax, eax
 .ret:
     add rsp, RESP_SIZE + 32
@@ -4126,6 +4147,8 @@ tab_switch:
     mov dword [rbx + BS_HOVER_NODE], -1
     mov dword [rbx + BS_HOVER_URL_LEN], 0
     mov dword [rbx + BS_URL_FOCUSED], 0
+    mov rdi, rbx
+    call gui_on_navigate
 
     call sys_now_us
     push rax
@@ -4286,6 +4309,8 @@ tab_close:
     call url_parse
     lea rax, [rbx + BS_CUR_URL]
     mov [rbx + BS_DOC + DOC_BASE_URL_PTR], rax
+    mov rdi, rbx
+    call gui_on_navigate
     call sys_now_us
     push rax
     mov rdi, rbx
@@ -4607,6 +4632,8 @@ gui_handle_event:
     je .on_mouse_move
     cmp eax, EV_MOUSE_DOWN
     je .on_mouse_down
+    cmp eax, EV_MOUSE_UP
+    je .on_mouse_up
     cmp eax, EV_KEYPRESS
     je .on_keypress
     jmp .cont
@@ -4639,6 +4666,15 @@ gui_handle_event:
     mov [r12 + BS_MOUSE_X], eax
     mov eax, [rbx + EV_Y]
     mov [r12 + BS_MOUSE_Y], eax
+    ; Active drag selection in a text field?
+    mov esi, [r12 + BS_MOUSE_DRAG_FIELD]
+    test esi, esi
+    jz .mm_not_drag
+    mov rdi, r12
+    mov edx, [rbx + EV_X]
+    call gui_field_drag_to
+    jmp .cont
+.mm_not_drag:
     ; Live Chrome Box-Model DOM Picker hover!
     cmp dword [r12 + BS_PICKER_ACTIVE], 0
     je .mm_normal
@@ -4700,15 +4736,72 @@ gui_handle_event:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
+.on_mouse_up:
+    mov esi, [r12 + BS_MOUSE_DRAG_FIELD]
+    test esi, esi
+    jz .cont
+    mov dword [r12 + BS_MOUSE_DRAG_FIELD], 0
+    mov rdi, r12
+    call gui_publish_primary
+    jmp .cont
+
 .on_mouse_down:
     mov eax, [rbx + EV_BUTTON]
     cmp eax, 4
     je .wheel_up
     cmp eax, 5
     je .wheel_down
+    cmp eax, 2
+    jne .md_chk_left
+    ; Middle click: paste X11 PRIMARY selection into active field
+    mov rdi, r12
+    call gui_active_field
+    test eax, eax
+    jz .cont
+    mov esi, eax
+    mov rdi, r12
+    mov edx, 1
+    call gui_field_paste
+    jmp .cont
+.md_chk_left:
     cmp eax, 1
     jne .cont
 
+    ; Find Bar hit-test (overlay at top-right of viewport) takes priority over page
+    cmp dword [r12 + BS_FIND_OPEN], 0
+    je .md_chk_devtools
+    mov eax, [r12 + BS_FB + FB_WIDTH]
+    sub eax, 338
+    cmp eax, 12
+    jge .md_fbx_ok
+    mov eax, 12
+.md_fbx_ok:
+    mov ecx, eax                ; bar_x
+    mov edx, CHROME_HEADER_H + 10 ; bar_y
+    mov r8d, [rbx + EV_X]
+    lea r9d, [ecx - 1]
+    cmp r8d, r9d
+    jl .md_chk_devtools
+    add ecx, 321
+    cmp r8d, ecx
+    jge .md_chk_devtools
+    mov r8d, [rbx + EV_Y]
+    lea r9d, [edx - 1]
+    cmp r8d, r9d
+    jl .md_chk_devtools
+    add edx, 35
+    cmp r8d, edx
+    jge .md_chk_devtools
+    mov rdi, r12
+    call gui_clear_focus
+    mov rdi, r12
+    mov esi, TE_FIELD_FIND
+    mov edx, [rbx + EV_X]
+    mov ecx, [rbx + EV_Y]
+    call gui_field_click
+    jmp .cont
+
+.md_chk_devtools:
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .hit_browser
     mov rdi, r12
@@ -4717,12 +4810,43 @@ gui_handle_event:
     call devtools_handle_click
     test rax, rax
     jz .hit_browser
+    mov dword [r12 + BS_FIND_OPEN], 0
     mov dword [r12 + BS_URL_FOCUSED], 0
     mov dword [r12 + BS_FOCUSED_NODE], -1
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    ; Map clicks below DevTools header into Console/CSS field if focused
+    mov eax, [r12 + BS_FB + FB_HEIGHT]
+    sub eax, CHROME_BOT_H + DEVTOOLS_H
+    cmp eax, CHROME_HEADER_H
+    jge .dt_y0_ok
+    mov eax, CHROME_HEADER_H
+.dt_y0_ok:
+    add eax, 30
+    cmp [rbx + EV_Y], eax
+    jl .dt_no_map
+    mov rdi, r12
+    call gui_active_field
+    cmp eax, TE_FIELD_CONSOLE
+    je .dt_map
+    cmp eax, TE_FIELD_STYLE
+    jne .dt_no_map
+.dt_map:
+    mov esi, eax
+    mov rdi, r12
+    mov edx, [rbx + EV_X]
+    mov ecx, [rbx + EV_Y]
+    call gui_field_click
+    jmp .cont
+.dt_no_map:
+    mov rdi, r12
+    call gui_active_field
+    mov dword [r12 + BS_MOUSE_DRAG_FIELD], 0
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
 .hit_browser:
+    mov dword [r12 + BS_FIND_OPEN], 0
+    mov dword [r12 + BS_MOUSE_DRAG_FIELD], 0
     ; If Box-Model Picker is active and user clicks in viewport, select that DOM node in Elements/Styles!
     cmp dword [r12 + BS_PICKER_ACTIVE], 0
     je .hb_chk_pdf
@@ -4757,6 +4881,7 @@ gui_handle_event:
     jmp .cont
 .hb_normal:
     mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov dword [r12 + BS_STYLE_EDIT_FOCUSED], 0
     sub rsp, 16
     mov rdi, r12
     mov esi, [rbx + EV_X]
@@ -4862,6 +4987,10 @@ gui_handle_event:
     xor dword [r12 + BS_DEVTOOLS_OPEN], 1
     mov dword [r12 + BS_DEVTOOLS_SCROLL], 0
     mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov dword [r12 + BS_STYLE_EDIT_FOCUSED], 0
+    mov dword [r12 + BS_MOUSE_DRAG_FIELD], 0
+    mov rdi, r12
+    call gui_active_field
     mov rdi, r12
     call layout_build
     mov dword [r12 + BS_NEEDS_REPAINT], 1
@@ -4869,17 +4998,23 @@ gui_handle_event:
 
 .click_tab:
     mov rdi, r12
+    call gui_clear_focus
+    mov rdi, r12
     mov esi, r13d
     call tab_switch
     jmp .cont
 
 .click_tab_close:
     mov rdi, r12
+    call gui_clear_focus
+    mov rdi, r12
     mov esi, r13d
     call tab_close
     jmp .cont
 
 .click_tab_new:
+    mov rdi, r12
+    call gui_clear_focus
     mov rdi, r12
     call tab_new
     jmp .cont
@@ -4897,20 +5032,34 @@ gui_handle_event:
     jmp .cont
 
 .click_url:
-    mov dword [r12 + BS_URL_FOCUSED], 1
-    mov dword [r12 + BS_FOCUSED_NODE], -1
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    mov rdi, r12
+    call gui_url_begin_focus
+    mov rdi, r12
+    mov esi, TE_FIELD_URL
+    mov edx, [rbx + EV_X]
+    mov ecx, [rbx + EV_Y]
+    call gui_field_click
     jmp .cont
 
 .click_input:
     mov dword [r12 + BS_URL_FOCUSED], 0
+    mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov dword [r12 + BS_STYLE_EDIT_FOCUSED], 0
+    mov dword [r12 + BS_FIND_OPEN], 0
+    mov dword [r12 + BS_SEL_FIELD], 0
+    mov dword [r12 + BS_MOUSE_DRAG_FIELD], 0
     mov [r12 + BS_FOCUSED_NODE], r13d
     mov dword [r12 + BS_NEEDS_REPAINT], 1
+    mov rdi, r12
+    mov esi, TE_FIELD_INPUT
+    mov edx, [rbx + EV_X]
+    mov ecx, [rbx + EV_Y]
+    call gui_field_click
     jmp .cont
 
 .click_button:
-    mov dword [r12 + BS_URL_FOCUSED], 0
-    mov dword [r12 + BS_FOCUSED_NODE], -1
+    mov rdi, r12
+    call gui_clear_focus
     lea rdi, [r12 + BS_DOC]
     mov esi, r13d
     call js_trigger_click
@@ -4937,8 +5086,8 @@ gui_handle_event:
     jmp .cont
 
 .click_link:
-    mov dword [r12 + BS_URL_FOCUSED], 0
-    mov dword [r12 + BS_FOCUSED_NODE], -1
+    mov rdi, r12
+    call gui_clear_focus
     lea rdi, [r12 + BS_DOC]
     mov esi, r13d
     call js_trigger_click
@@ -4981,9 +5130,8 @@ gui_handle_event:
     jmp .cont
 
 .unfocus_all:
-    mov dword [r12 + BS_URL_FOCUSED], 0
-    mov dword [r12 + BS_FOCUSED_NODE], -1
-    mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov rdi, r12
+    call gui_clear_focus
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
@@ -5010,21 +5158,30 @@ gui_handle_event:
     cmp eax, 'W'
     je .ctrl_w
     cmp eax, 'l'
-    je .focus_url_clear
+    je .ctrl_l_select
     cmp eax, 'L'
-    je .focus_url_clear
+    je .ctrl_l_select
     cmp eax, 'f'
-    je .open_find_bar
+    je .ctrl_f_open
     cmp eax, 'F'
-    je .open_find_bar
-    ; Ctrl+Shift+C: Chrome Box-Model DOM Picker toggle!
+    je .ctrl_f_open
+    cmp eax, 'c'
+    je .chk_ctrl_shift_c
+    cmp eax, 'C'
+    je .chk_ctrl_shift_c
+    jmp .chk_alt_nav
+.chk_ctrl_shift_c:
     test ecx, MOD_SHIFT
     jz .chk_alt_nav
-    cmp eax, 'c'
-    je .toggle_picker
-    cmp eax, 'C'
-    je .toggle_picker
-    jmp .chk_alt_nav
+    mov rdi, r12
+    call gui_active_field
+    test eax, eax
+    jz .toggle_picker
+    mov esi, eax
+    mov rdi, r12
+    xor edx, edx
+    call gui_field_copy
+    jmp .cont
 
 .toggle_picker:
     xor dword [r12 + BS_PICKER_ACTIVE], 1
@@ -5033,12 +5190,34 @@ gui_handle_event:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 
-.open_find_bar:
+.ctrl_f_open:
+    mov rdi, r12
+    call gui_clear_focus
     mov dword [r12 + BS_FIND_OPEN], 1
-    mov dword [r12 + BS_URL_FOCUSED], 0
-    mov dword [r12 + BS_FOCUSED_NODE], -1
-    mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov dword [r12 + BS_SEL_FIELD], TE_FIELD_FIND
+    mov eax, [r12 + BS_FIND_LEN]
+    test eax, eax
+    jns .cf_len_ok
+    xor eax, eax
+.cf_len_ok:
+    cmp eax, 126
+    jbe .cf_len_cl
+    mov eax, 126
+.cf_len_cl:
+    mov [r12 + BS_FIND_LEN], eax
+    mov byte [r12 + BS_FIND_BUF + rax], 0
+    mov dword [r12 + BS_FIND_ANCHOR], 0
+    mov [r12 + BS_FIND_CURSOR], eax
+    mov dword [r12 + BS_FIND_MATCH_IDX], 0
     mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+
+.ctrl_l_select:
+    mov rdi, r12
+    call gui_url_begin_focus
+    mov rdi, r12
+    mov esi, TE_FIELD_URL
+    call gui_field_select_all
     jmp .cont
 
 .ctrl_w:
@@ -5047,107 +5226,43 @@ gui_handle_event:
     call tab_close
     jmp .cont
 
-.focus_url_clear:
-    mov dword [r12 + BS_URL_FOCUSED], 1
-    mov dword [r12 + BS_FOCUSED_NODE], -1
-    mov dword [r12 + BS_CONSOLE_FOCUSED], 0
-    mov dword [r12 + BS_URL_LEN], 0
-    mov byte [r12 + BS_URL_BUF], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-
 .chk_alt_nav:
+    mov eax, [rbx + EV_KEY]
+    mov ecx, [rbx + EV_MODS]
     test ecx, MOD_ALT
-    jz .chk_dt_keys
+    jz .route_field
     cmp eax, UIKEY_LEFT
     je .click_back
     cmp eax, UIKEY_RIGHT
     je .click_fwd
 
-.chk_dt_keys:
-    ; Forward page/zoom keys to Native PDF Viewer when active (unless URL bar / DevTools focused)
+.route_field:
+    mov rdi, r12
+    call gui_active_field
+    test eax, eax
+    jz .chk_pdf_keys
+    mov rdi, r12
+    mov esi, [rbx + EV_KEY]
+    mov edx, [rbx + EV_MODS]
+    call gui_field_handle_key
+    jmp .cont
+
+.chk_pdf_keys:
+    mov eax, [rbx + EV_KEY]
+    mov ecx, [rbx + EV_MODS]
     cmp dword [r12 + BS_PDF_MODE], 0
-    je .chk_find_keys
-    cmp dword [r12 + BS_URL_FOCUSED], 0
-    jne .chk_find_keys
-    cmp dword [r12 + BS_CONSOLE_FOCUSED], 0
-    jne .chk_find_keys
-    cmp dword [r12 + BS_STYLE_EDIT_FOCUSED], 0
-    jne .chk_find_keys
+    je .chk_dt_legacy
     mov edi, eax
     call pdf_view_handle_key
     test eax, eax
-    jz .chk_find_keys
+    jz .chk_dt_legacy
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
-.chk_find_keys:
-    ; Handle Ctrl+F Find Bar typing when open
-    cmp dword [r12 + BS_FIND_OPEN], 0
-    je .chk_dt_keys_real
-    cmp eax, UIKEY_ESCAPE
-    jne .find_chk_enter
-    mov dword [r12 + BS_FIND_OPEN], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-.find_chk_enter:
-    cmp eax, UIKEY_ENTER
-    jne .find_chk_bs
-    mov edx, [r12 + BS_FIND_MATCH_CNT]
-    test edx, edx
-    jz .cont
-    mov r8d, [r12 + BS_FIND_MATCH_IDX]
-    test ecx, MOD_SHIFT
-    jnz .find_prev
-    inc r8d
-    cmp r8d, edx
-    jb .find_set_idx
-    xor r8d, r8d
-    jmp .find_set_idx
-.find_prev:
-    dec r8d
-    jns .find_set_idx
-    lea r8d, [edx - 1]
-.find_set_idx:
-    mov [r12 + BS_FIND_MATCH_IDX], r8d
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-.find_chk_bs:
-    cmp eax, UIKEY_BACKSPACE
-    jne .find_chk_ch
-    mov edx, [r12 + BS_FIND_LEN]
-    test edx, edx
-    jz .cont
-    dec edx
-    mov [r12 + BS_FIND_LEN], edx
-    mov byte [r12 + BS_FIND_BUF + rdx], 0
-    mov dword [r12 + BS_FIND_MATCH_IDX], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-.find_chk_ch:
-    cmp eax, 32
-    jl .chk_dt_keys_real
-    cmp eax, 126
-    jg .chk_dt_keys_real
-    mov edx, [r12 + BS_FIND_LEN]
-    cmp edx, 126
-    jae .cont
-    mov [r12 + BS_FIND_BUF + rdx], al
-    inc edx
-    mov [r12 + BS_FIND_LEN], edx
-    mov byte [r12 + BS_FIND_BUF + rdx], 0
-    mov dword [r12 + BS_FIND_MATCH_IDX], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-
-.chk_dt_keys_real:
+.chk_dt_legacy:
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
-    je .chk_url_focus
-    ; Forward keys to DevTools when Console is focused OR JIT tab is open and navigating
-    cmp dword [r12 + BS_CONSOLE_FOCUSED], 0
-    jne .do_dt_key
+    je .chk_js_keydown
     cmp dword [r12 + BS_DEVTOOLS_TAB], DTAB_JIT
-    jne .chk_url_focus
-.do_dt_key:
+    jne .chk_js_keydown
     push rax
     push rcx
     mov rdi, r12
@@ -5159,98 +5274,8 @@ gui_handle_event:
     pop rax
     test edx, edx
     jnz .cont
-
-.chk_url_focus:
-    cmp dword [r12 + BS_URL_FOCUSED], 0
-    je .chk_input_focus
-    cmp eax, UIKEY_ESCAPE
-    je .unfocus_all
-    cmp eax, UIKEY_ENTER
-    je .submit_url_bar
-    cmp eax, UIKEY_BACKSPACE
-    jne .url_char
-    mov edx, [r12 + BS_URL_LEN]
-    test edx, edx
-    jz .cont
-    dec edx
-    mov [r12 + BS_URL_LEN], edx
-    mov byte [r12 + BS_URL_BUF + rdx], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-.url_char:
-    cmp eax, 32
-    jl .cont
-    cmp eax, 126
-    jg .cont
-    mov edx, [r12 + BS_URL_LEN]
-    cmp edx, URL_MAX_LEN - 2
-    jae .cont
-    mov [r12 + BS_URL_BUF + rdx], al
-    inc edx
-    mov [r12 + BS_URL_LEN], edx
-    mov byte [r12 + BS_URL_BUF + rdx], 0
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-
-.submit_url_bar:
-    sub rsp, URL_MAX_LEN
-    lea rdi, [r12 + BS_URL_BUF]
-    mov rsi, rsp
-    call normalize_input_url
-    mov rdi, r12
-    mov rsi, rsp
-    mov rdx, rax
-    call browser_navigate
-    add rsp, URL_MAX_LEN
-    jmp .cont
-
-.chk_input_focus:
-    mov r13d, [r12 + BS_FOCUSED_NODE]
-    cmp r13d, 0
-    jl .chk_js_keydown
-    cmp eax, UIKEY_ESCAPE
-    je .unfocus_all
-    cmp eax, UIKEY_ENTER
-    jne .in_edit
-    mov rdi, r12
-    mov esi, r13d
-    call browser_submit_form
-    jmp .cont
-.in_edit:
-    mov rdx, r13
-    shl rdx, 7
-    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
-    mov r8, [rdx + NODE_INPUT_BUF]
-    test r8, r8
-    jz .chk_js_keydown
-    cmp eax, UIKEY_BACKSPACE
-    jne .in_char
-    mov r9d, [rdx + NODE_INPUT_LEN]
-    test r9d, r9d
-    jz .cont
-    dec r9d
-    mov [rdx + NODE_INPUT_LEN], r9d
-    mov byte [r8 + r9], 0
-    mov rdi, r12
-    call layout_build
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
-.in_char:
-    cmp eax, 32
-    jl .cont
-    cmp eax, 126
-    jg .cont
-    mov r9d, [rdx + NODE_INPUT_LEN]
-    cmp r9d, 250
-    jae .cont
-    mov [r8 + r9], al
-    inc r9d
-    mov [rdx + NODE_INPUT_LEN], r9d
-    mov byte [r8 + r9], 0
-    mov rdi, r12
-    call layout_build
-    mov dword [r12 + BS_NEEDS_REPAINT], 1
-    jmp .cont
+    mov eax, [rbx + EV_KEY]
+    mov ecx, [rbx + EV_MODS]
 
 .chk_js_keydown:
     ; Dispatch keydown to page JS listeners (e.g. 3D raycaster WASD / Arrows!)
@@ -5654,5 +5679,1862 @@ print_stats_stdout:
 .p_alsa:
     call print_cstr
 
+    pop rbx
+    ret
+
+; ============================================================================
+; Shared GUI text field helpers
+; ============================================================================
+%define TE_DESC_BUF     0
+%define TE_DESC_LEN     8
+%define TE_DESC_CUR     16
+%define TE_DESC_ANC     24
+%define TE_DESC_CAP     32
+%define TE_DESC_SIZE    40
+
+; gui_get_field(rdi=state, esi=field, rdx=out_desc) -> eax=1 if valid, 0 otherwise
+; Fills a 40-byte descriptor with buffer/len/cursor/anchor pointers and capacity,
+; lazily initializing <input>/<textarea> storage on the DOM node when needed.
+gui_get_field:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    test r13, r13
+    jz .fail
+    ; clear descriptor
+    mov qword [r13 + 0], 0
+    mov qword [r13 + 8], 0
+    mov qword [r13 + 16], 0
+    mov qword [r13 + 24], 0
+    mov dword [r13 + 32], 0
+
+    cmp r12d, TE_FIELD_URL
+    je .f_url
+    cmp r12d, TE_FIELD_FIND
+    je .f_find
+    cmp r12d, TE_FIELD_INPUT
+    je .f_input
+    cmp r12d, TE_FIELD_CONSOLE
+    je .f_console
+    cmp r12d, TE_FIELD_STYLE
+    je .f_style
+    jmp .fail
+
+.f_url:
+    lea rax, [rbx + BS_URL_BUF]
+    mov [r13 + TE_DESC_BUF], rax
+    lea rax, [rbx + BS_URL_LEN]
+    mov [r13 + TE_DESC_LEN], rax
+    lea rax, [rbx + BS_URL_CURSOR]
+    mov [r13 + TE_DESC_CUR], rax
+    lea rax, [rbx + BS_URL_ANCHOR]
+    mov [r13 + TE_DESC_ANC], rax
+    mov dword [r13 + TE_DESC_CAP], 1022
+    jmp .clamp
+
+.f_find:
+    lea rax, [rbx + BS_FIND_BUF]
+    mov [r13 + TE_DESC_BUF], rax
+    lea rax, [rbx + BS_FIND_LEN]
+    mov [r13 + TE_DESC_LEN], rax
+    lea rax, [rbx + BS_FIND_CURSOR]
+    mov [r13 + TE_DESC_CUR], rax
+    lea rax, [rbx + BS_FIND_ANCHOR]
+    mov [r13 + TE_DESC_ANC], rax
+    mov dword [r13 + TE_DESC_CAP], 126
+    jmp .clamp
+
+.f_console:
+    lea rax, [rbx + BS_CONSOLE_IN]
+    mov [r13 + TE_DESC_BUF], rax
+    lea rax, [rbx + BS_CONSOLE_IN_LEN]
+    mov [r13 + TE_DESC_LEN], rax
+    lea rax, [rbx + BS_CONSOLE_CURSOR]
+    mov [r13 + TE_DESC_CUR], rax
+    lea rax, [rbx + BS_CONSOLE_ANCHOR]
+    mov [r13 + TE_DESC_ANC], rax
+    mov dword [r13 + TE_DESC_CAP], 254
+    jmp .clamp
+
+.f_style:
+    lea rax, [rbx + BS_STYLE_EDIT_BUF]
+    mov [r13 + TE_DESC_BUF], rax
+    lea rax, [rbx + BS_STYLE_EDIT_LEN]
+    mov [r13 + TE_DESC_LEN], rax
+    lea rax, [rbx + BS_STYLE_CURSOR]
+    mov [r13 + TE_DESC_CUR], rax
+    lea rax, [rbx + BS_STYLE_ANCHOR]
+    mov [r13 + TE_DESC_ANC], rax
+    mov dword [r13 + TE_DESC_CAP], 254
+    jmp .clamp
+
+.f_input:
+    mov r14d, [rbx + BS_FOCUSED_NODE]
+    test r14d, r14d
+    js .fail
+    cmp r14d, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jge .fail
+    mov rax, [rbx + BS_DOC + DOC_NODES_PTR]
+    test rax, rax
+    jz .fail
+    mov rcx, r14
+    shl rcx, 7
+    add rax, rcx
+    mov r15, rax                ; DomNode*
+    cmp qword [r15 + NODE_INPUT_BUF], 0
+    jne .in_have_buf
+    ; Lazy init: allocate 256 bytes and load text content
+    lea rdi, [rbx + BS_DOC + DOC_ARENA]
+    mov esi, 256
+    call arena_alloc
+    test rax, rax
+    jz .fail
+    mov [r15 + NODE_INPUT_BUF], rax
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r14d
+    mov rdx, rax
+    mov ecx, 250
+    call dom_get_text_content
+    mov [r15 + NODE_INPUT_LEN], eax
+    mov [rbx + BS_INPUT_CURSOR], eax
+    mov [rbx + BS_INPUT_ANCHOR], eax
+.in_have_buf:
+    mov rax, [r15 + NODE_INPUT_BUF]
+    test rax, rax
+    jz .fail
+    mov [r13 + TE_DESC_BUF], rax
+    lea rax, [r15 + NODE_INPUT_LEN]
+    mov [r13 + TE_DESC_LEN], rax
+    lea rax, [rbx + BS_INPUT_CURSOR]
+    mov [r13 + TE_DESC_CUR], rax
+    lea rax, [rbx + BS_INPUT_ANCHOR]
+    mov [r13 + TE_DESC_ANC], rax
+    mov dword [r13 + TE_DESC_CAP], 250
+
+.clamp:
+    mov r8, [r13 + TE_DESC_BUF]
+    mov r9, [r13 + TE_DESC_LEN]
+    mov eax, [r9]
+    test eax, eax
+    jns .len_nn
+    xor eax, eax
+.len_nn:
+    mov ecx, [r13 + TE_DESC_CAP]
+    cmp eax, ecx
+    jbe .len_ok
+    mov eax, ecx
+.len_ok:
+    mov [r9], eax
+    mov byte [r8 + rax], 0
+    ; align cursor
+    mov r10, [r13 + TE_DESC_CUR]
+    mov esi, [r10]
+    mov rdi, r8
+    mov edx, eax
+    call te_utf8_align
+    mov [r10], eax
+    ; align anchor
+    mov r10, [r13 + TE_DESC_ANC]
+    mov esi, [r10]
+    mov rdi, r8
+    mov edx, [r13 + 8]
+    mov edx, [r9]
+    call te_utf8_align
+    mov [r10], eax
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_active_field(rdi=state) -> eax = active TE_FIELD_* and stores BS_SEL_FIELD
+gui_active_field:
+    mov ecx, TE_FIELD_NONE
+    cmp dword [rdi + BS_FIND_OPEN], 0
+    je .not_find
+    mov ecx, TE_FIELD_FIND
+    jmp .set
+.not_find:
+    cmp dword [rdi + BS_DEVTOOLS_OPEN], 0
+    je .chk_url
+    cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_CONSOLE
+    jne .chk_style
+    cmp dword [rdi + BS_CONSOLE_FOCUSED], 0
+    je .chk_url
+    mov ecx, TE_FIELD_CONSOLE
+    jmp .set
+.chk_style:
+    cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    jne .chk_url
+    cmp dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    je .chk_url
+    mov ecx, TE_FIELD_STYLE
+    jmp .set
+.chk_url:
+    cmp dword [rdi + BS_URL_FOCUSED], 0
+    je .chk_input
+    mov ecx, TE_FIELD_URL
+    jmp .set
+.chk_input:
+    cmp dword [rdi + BS_FOCUSED_NODE], 0
+    jl .set
+    mov ecx, TE_FIELD_INPUT
+.set:
+    mov [rdi + BS_SEL_FIELD], ecx
+    mov eax, ecx
+    ret
+
+; gui_clear_focus(rdi=state)
+gui_clear_focus:
+    mov dword [rdi + BS_URL_FOCUSED], 0
+    mov dword [rdi + BS_FOCUSED_NODE], -1
+    mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    mov dword [rdi + BS_SEL_FIELD], 0
+    mov dword [rdi + BS_MOUSE_DRAG_FIELD], 0
+    ret
+
+; gui_refresh_url_snap(rdi=state) - snapshot current BS_URL_BUF into g_url_snap
+gui_refresh_url_snap:
+    push rbx
+    sub rsp, 16
+    mov rbx, rdi
+    mov ecx, [rbx + BS_URL_LEN]
+    test ecx, ecx
+    jns .len_ok
+    xor ecx, ecx
+.len_ok:
+    cmp ecx, URL_MAX_LEN - 1
+    jbe .len_clamped
+    mov ecx, URL_MAX_LEN - 1
+.len_clamped:
+    mov [rsp], ecx
+    lea rdi, [rel g_url_snap]
+    lea rsi, [rbx + BS_URL_BUF]
+    mov edx, ecx
+    call mem_copy
+    mov ecx, [rsp]
+    lea rax, [rel g_url_snap]
+    mov byte [rax + rcx], 0
+    mov [rel g_url_snap_len], ecx
+    add rsp, 16
+    pop rbx
+    ret
+
+; gui_url_begin_focus(rdi=state) - enter URL focus; snapshot current URL on transition
+gui_url_begin_focus:
+    push rbx
+    mov rbx, rdi
+    cmp dword [rbx + BS_URL_FOCUSED], 0
+    jne .already
+    call gui_refresh_url_snap
+    mov dword [rbx + BS_URL_SCROLL_PX], 0
+.already:
+    mov dword [rbx + BS_FIND_OPEN], 0
+    mov dword [rbx + BS_URL_FOCUSED], 1
+    mov dword [rbx + BS_FOCUSED_NODE], -1
+    mov dword [rbx + BS_CONSOLE_FOCUSED], 0
+    mov dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
+    mov dword [rbx + BS_SEL_FIELD], TE_FIELD_URL
+    mov dword [rbx + BS_MOUSE_DRAG_FIELD], 0
+    ; clamp URL length and cursor/anchor
+    mov eax, [rbx + BS_URL_LEN]
+    test eax, eax
+    jns .ul_ok
+    xor eax, eax
+.ul_ok:
+    cmp eax, 1022
+    jbe .ul_cl
+    mov eax, 1022
+.ul_cl:
+    mov [rbx + BS_URL_LEN], eax
+    mov byte [rbx + BS_URL_BUF + rax], 0
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_CURSOR]
+    mov edx, eax
+    call te_utf8_align
+    mov [rbx + BS_URL_CURSOR], eax
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_ANCHOR]
+    mov edx, [rbx + BS_URL_LEN]
+    call te_utf8_align
+    mov [rbx + BS_URL_ANCHOR], eax
+    pop rbx
+    ret
+
+; gui_url_restore_unfocus(rdi=state) - restore snap URL and clear URL focus
+gui_url_restore_unfocus:
+    push rbx
+    sub rsp, 16
+    mov rbx, rdi
+    mov ecx, [rel g_url_snap_len]
+    test ecx, ecx
+    jns .l_ok
+    xor ecx, ecx
+.l_ok:
+    cmp ecx, URL_MAX_LEN - 1
+    jbe .l_cl
+    mov ecx, URL_MAX_LEN - 1
+.l_cl:
+    mov [rsp], ecx
+    lea rdi, [rbx + BS_URL_BUF]
+    lea rsi, [rel g_url_snap]
+    mov edx, ecx
+    call mem_copy
+    mov ecx, [rsp]
+    mov [rbx + BS_URL_LEN], ecx
+    mov byte [rbx + BS_URL_BUF + rcx], 0
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_CURSOR]
+    mov edx, ecx
+    call te_utf8_align
+    mov [rbx + BS_URL_CURSOR], eax
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_ANCHOR]
+    mov edx, [rbx + BS_URL_LEN]
+    call te_utf8_align
+    mov [rbx + BS_URL_ANCHOR], eax
+    mov dword [rbx + BS_URL_FOCUSED], 0
+    mov dword [rbx + BS_SEL_FIELD], 0
+    mov dword [rbx + BS_MOUSE_DRAG_FIELD], 0
+    mov dword [rbx + BS_URL_SCROLL_PX], 0
+    add rsp, 16
+    pop rbx
+    ret
+
+; gui_on_navigate(rdi=state) - reset editing focus/cursors and snapshot current URL
+gui_on_navigate:
+    push rbx
+    mov rbx, rdi
+    mov rdi, rbx
+    call gui_clear_focus
+    mov eax, [rbx + BS_URL_LEN]
+    test eax, eax
+    jns .n_l_ok
+    xor eax, eax
+.n_l_ok:
+    cmp eax, URL_MAX_LEN - 1
+    jbe .n_l_cl
+    mov eax, URL_MAX_LEN - 1
+.n_l_cl:
+    mov [rbx + BS_URL_LEN], eax
+    mov byte [rbx + BS_URL_BUF + rax], 0
+    mov dword [rbx + BS_URL_CURSOR], 0
+    mov dword [rbx + BS_URL_ANCHOR], 0
+    mov dword [rbx + BS_URL_SCROLL_PX], 0
+    mov dword [rbx + BS_INP_SCROLL_PX], 0
+    mov dword [rbx + BS_FIND_MATCH_IDX], 0
+    mov rdi, rbx
+    call gui_refresh_url_snap
+    mov rdi, rbx
+    call gui_active_field
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    pop rbx
+    ret
+
+; gui_field_geom(rdi=state, esi=field, rdx=out16)
+; out16: [0]=text_x [4]=text_y [8]=scroll_px [12]=avail_w
+; Computes current field text geometry from state/layout. Returns eax=1 ok.
+gui_field_geom:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 16
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    test r13, r13
+    jz .fail
+
+    cmp r12d, TE_FIELD_URL
+    je .g_url
+    cmp r12d, TE_FIELD_FIND
+    je .g_find
+    cmp r12d, TE_FIELD_INPUT
+    je .g_input
+    cmp r12d, TE_FIELD_CONSOLE
+    je .g_console
+    cmp r12d, TE_FIELD_STYLE
+    je .g_style
+    jmp .fail
+
+.g_url:
+    mov eax, [rbx + BS_FB + FB_WIDTH]
+    sub eax, 156
+    cmp eax, 64
+    jge .gu_w_ok
+    mov eax, 64
+.gu_w_ok:
+    mov ecx, 100                ; normal text start
+    cmp dword [rbx + BS_USED_TLS], 0
+    je .gu_tx_ok
+    mov ecx, 136                ; unverified badge
+    cmp dword [rbx + BS_CERT_VERIFIED], 0
+    je .gu_tx_ok
+    mov ecx, 158                ; verified X.509 badge
+.gu_tx_ok:
+    mov [r13 + 0], ecx
+    mov dword [r13 + 4], 44
+    mov edx, [rbx + BS_URL_SCROLL_PX]
+    mov [r13 + 8], edx
+    add eax, 86
+    sub eax, ecx
+    sub eax, 14
+    cmp eax, 16
+    jge .gu_av_ok
+    mov eax, 16
+.gu_av_ok:
+    mov [r13 + 12], eax
+    jmp .ok
+
+.g_find:
+    mov eax, [rbx + BS_FB + FB_WIDTH]
+    sub eax, 338
+    cmp eax, 12
+    jge .gf_bx_ok
+    mov eax, 12
+.gf_bx_ok:
+    add eax, 54
+    mov [r13 + 0], eax
+    mov dword [r13 + 4], CHROME_HEADER_H + 19
+    mov eax, [rbx + BS_FIND_SCROLL_PX]
+    mov [r13 + 8], eax
+    mov dword [r13 + 12], 180
+    jmp .ok
+
+.g_input:
+    mov eax, [rbx + BS_FOCUSED_NODE]
+    test eax, eax
+    js .fail
+    mov rdi, rbx
+    mov esi, eax
+    mov edx, LKIND_INPUT
+    mov rcx, rsp
+    call layout_item_geom
+    test eax, eax
+    jz .fail
+    mov eax, [rsp + 0]          ; item doc x
+    add eax, 10
+    mov [r13 + 0], eax
+    mov eax, [rsp + 4]          ; item doc y
+    sub eax, [rbx + BS_SCROLL_Y]
+    add eax, CHROME_HEADER_H
+    mov ecx, [rsp + 12]         ; item h
+    cmp ecx, 50
+    jge .gi_top
+    sub ecx, 16
+    sar ecx, 1
+    cmp ecx, 3
+    jge .gi_yoff_ok
+    mov ecx, 3
+    jmp .gi_yoff_ok
+.gi_top:
+    mov ecx, 8
+.gi_yoff_ok:
+    add eax, ecx
+    mov [r13 + 4], eax
+    mov eax, [rbx + BS_INP_SCROLL_PX]
+    mov [r13 + 8], eax
+    mov eax, [rsp + 8]          ; item w
+    sub eax, 20
+    cmp eax, 16
+    jge .gi_av_ok
+    mov eax, 16
+.gi_av_ok:
+    mov [r13 + 12], eax
+    jmp .ok
+
+.g_console:
+    mov eax, [rbx + BS_FB + FB_HEIGHT]
+    sub eax, CHROME_BOT_H + DEVTOOLS_H
+    cmp eax, CHROME_HEADER_H
+    jge .gc_y0_ok
+    mov eax, CHROME_HEADER_H
+.gc_y0_ok:
+    add eax, DEVTOOLS_H - 24
+    mov [r13 + 4], eax
+    mov dword [r13 + 0], 28
+    mov eax, [rbx + BS_CONSOLE_SCROLL_PX]
+    mov [r13 + 8], eax
+    mov eax, [rbx + BS_FB + FB_WIDTH]
+    sub eax, 44
+    cmp eax, 16
+    jge .gc_av_ok
+    mov eax, 16
+.gc_av_ok:
+    mov [r13 + 12], eax
+    jmp .ok
+
+.g_style:
+    mov eax, [rbx + BS_FB + FB_WIDTH]
+    imul eax, 3
+    xor edx, edx
+    mov ecx, 5
+    div ecx
+    cmp eax, 260
+    jge .gs_sx_ok
+    mov eax, 260
+.gs_sx_ok:
+    mov ecx, eax                ; split_x
+    mov edx, [rbx + BS_FB + FB_WIDTH]
+    sub edx, ecx
+    sub edx, 20                 ; box_w
+    cmp edx, 40
+    jl .fail
+    lea eax, [ecx + 26]
+    mov [r13 + 0], eax
+    mov eax, [rbx + BS_FB + FB_HEIGHT]
+    sub eax, CHROME_BOT_H + DEVTOOLS_H
+    cmp eax, CHROME_HEADER_H
+    jge .gs_y0_ok
+    mov eax, CHROME_HEADER_H
+.gs_y0_ok:
+    add eax, DEVTOOLS_H - 32
+    mov [r13 + 4], eax
+    mov eax, [rbx + BS_STYLE_SCROLL_PX]
+    mov [r13 + 8], eax
+    sub edx, 16
+    cmp edx, 16
+    jge .gs_av_ok
+    mov edx, 16
+.gs_av_ok:
+    mov [r13 + 12], edx
+    jmp .ok
+
+.ok:
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 16
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_store_geom(rdi=state, esi=field) - persist computed geometry into BS_* block
+gui_field_store_geom:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12d, esi
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_field_geom
+    test eax, eax
+    jz .done
+    cmp r12d, TE_FIELD_URL
+    je .st_url
+    cmp r12d, TE_FIELD_FIND
+    je .st_find
+    cmp r12d, TE_FIELD_INPUT
+    je .st_inp
+    cmp r12d, TE_FIELD_CONSOLE
+    je .st_con
+    cmp r12d, TE_FIELD_STYLE
+    je .st_sty
+    jmp .done
+.st_url:
+    lea rdx, [rbx + BS_URL_TEXT_X]
+    jmp .copy
+.st_find:
+    lea rdx, [rbx + BS_FIND_TEXT_X]
+    jmp .copy
+.st_inp:
+    lea rdx, [rbx + BS_INP_TEXT_X]
+    jmp .copy
+.st_con:
+    lea rdx, [rbx + BS_CONSOLE_TEXT_X]
+    jmp .copy
+.st_sty:
+    lea rdx, [rbx + BS_STYLE_TEXT_X]
+.copy:
+    mov eax, [rsp + 0]
+    mov [rdx + 0], eax
+    mov eax, [rsp + 4]
+    mov [rdx + 4], eax
+    mov eax, [rsp + 8]
+    mov [rdx + 8], eax
+    mov eax, [rsp + 12]
+    mov [rdx + 12], eax
+.done:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; gui_x_to_offset(rdi=buf, esi=len, edx=rel_px, ecx=flags) -> eax byte offset
+; Chooses nearest UTF-8 code-point boundary to rel_px.
+gui_x_to_offset:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14d, ecx
+    test r12d, r12d
+    jle .zero
+    test r13d, r13d
+    jle .zero
+    mov dword [rsp + 0], 0      ; best offset
+    mov dword [rsp + 4], 0      ; best width
+.loop:
+    mov rdi, rbx
+    mov esi, [rsp + 0]
+    mov edx, r12d
+    call te_utf8_next
+    cmp eax, [rsp + 0]
+    jle .ret_best
+    mov [rsp + 8], eax          ; next offset
+    mov rdi, rbx
+    mov esi, eax
+    mov edx, r14d
+    call fb_measure_text
+    mov [rsp + 12], eax         ; next width
+    mov ecx, [rsp + 4]
+    mov edx, eax
+    sub edx, ecx
+    sar edx, 1
+    add ecx, edx                ; midpoint
+    cmp r13d, ecx
+    jl .ret_best
+    mov eax, [rsp + 8]
+    mov [rsp + 0], eax
+    mov ecx, [rsp + 12]
+    mov [rsp + 4], ecx
+    cmp eax, r12d
+    jl .loop
+    mov eax, r12d
+    jmp .out
+.ret_best:
+    mov eax, [rsp + 0]
+    jmp .out
+.zero:
+    xor eax, eax
+.out:
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_click_count(rdi=state, esi=x, edx=y, ecx=field) -> eax count 1..3
+gui_click_count:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14d, ecx
+    call sys_now_us
+    mov r15, rax                ; now
+    mov r8d, 1                  ; default count
+    cmp dword [rbx + BS_LAST_CLICK_FIELD], r14d
+    jne .store
+    mov rax, r15
+    sub rax, [rbx + BS_LAST_CLICK_US]
+    cmp rax, 500000
+    jg .store
+    mov eax, r12d
+    sub eax, [rbx + BS_LAST_CLICK_X]
+    mov edx, eax
+    cmp edx, 0
+    jge .dx_ok
+    neg edx
+.dx_ok:
+    cmp edx, 4
+    jg .store
+    mov eax, r13d
+    sub eax, [rbx + BS_LAST_CLICK_Y]
+    mov edx, eax
+    cmp edx, 0
+    jge .dy_ok
+    neg edx
+.dy_ok:
+    cmp edx, 4
+    jg .store
+    mov r8d, [rbx + BS_CLICK_COUNT]
+    inc r8d
+    cmp r8d, 3
+    jle .store
+    mov r8d, 3
+.store:
+    mov [rbx + BS_LAST_CLICK_US], r15
+    mov [rbx + BS_LAST_CLICK_X], r12d
+    mov [rbx + BS_LAST_CLICK_Y], r13d
+    mov [rbx + BS_LAST_CLICK_FIELD], r14d
+    mov [rbx + BS_CLICK_COUNT], r8d
+    mov eax, r8d
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_delete(rdi=state, esi=field, edx=kind) -> eax=1 if changed
+; kind: 0=backspace, 1=delete, 2=word backspace, 3=word delete
+gui_field_delete:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov r14, [rsp + TE_DESC_BUF]
+    mov r15, [rsp + TE_DESC_LEN]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov ecx, [rax]
+    cmp edx, ecx
+    jne .has_sel
+    mov [rsp + 44], edx         ; remember cursor (te_word_* clobbers edx)
+    ; no selection: validate operation can change text
+    cmp r13d, 0
+    je .chk_bs
+    cmp r13d, 1
+    je .chk_del
+    cmp r13d, 2
+    je .chk_wbs
+    ; word delete right
+    mov rdi, r14
+    mov esi, [r15]
+    mov edx, [rsp + 44]
+    call te_word_right
+    cmp eax, [rsp + 44]
+    je .fail
+    mov [rsp + 40], eax
+    jmp .do_record
+.chk_wbs:
+    mov rdi, r14
+    mov esi, [r15]
+    mov edx, [rsp + 44]
+    call te_word_left
+    cmp eax, [rsp + 44]
+    je .fail
+    mov [rsp + 40], eax
+    jmp .do_record
+.chk_bs:
+    test edx, edx
+    jle .fail
+    jmp .do_record
+.chk_del:
+    cmp edx, [r15]
+    jge .fail
+    jmp .do_record
+.has_sel:
+    mov dword [rsp + 40], -1    ; selection path marker
+
+.do_record:
+    mov edi, r12d
+    mov rsi, r14
+    mov edx, [r15]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov r8d, [rax]
+    call te_hist_record
+
+    cmp dword [rsp + 40], -1
+    jne .not_plain_sel
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_delete_sel
+    jmp .after_op
+.not_plain_sel:
+    cmp r13d, 0
+    je .do_bs
+    cmp r13d, 1
+    je .do_del
+    ; word op: anchor = target stored in [rsp+40], then delete selection range
+    mov rax, [rsp + TE_DESC_ANC]
+    mov ecx, [rsp + 40]
+    mov [rax], ecx
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_delete_sel
+    jmp .after_op
+.do_bs:
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_backspace
+    jmp .after_op
+.do_del:
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_delete
+.after_op:
+    test eax, eax
+    jz .fail
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_changed
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_undo_redo(rdi=state, esi=field, edx=redo) -> eax=1 if applied
+gui_field_undo_redo:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov edi, r12d
+    mov rsi, [rsp + TE_DESC_BUF]
+    mov rdx, [rsp + TE_DESC_LEN]
+    mov rcx, [rsp + TE_DESC_CUR]
+    mov r8, [rsp + TE_DESC_ANC]
+    mov r9d, [rsp + TE_DESC_CAP]
+    test r13d, r13d
+    jnz .do_redo
+    call te_hist_undo
+    jmp .after
+.do_redo:
+    call te_hist_redo
+.after:
+    test eax, eax
+    js .fail
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_changed
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_select_all(rdi=state, esi=field) -> eax=1
+gui_field_select_all:
+    push rbx
+    push r12
+    sub rsp, 56
+    mov rbx, rdi
+    mov r12d, esi
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov rax, [rsp + TE_DESC_ANC]
+    mov dword [rax], 0
+    mov rax, [rsp + TE_DESC_LEN]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov [rax], ecx
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 56
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_changed(rdi=state, esi=field) - post-edit notifications
+gui_field_changed:
+    push rbx
+    push r12
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12d, esi
+    cmp r12d, TE_FIELD_FIND
+    jne .not_find
+    mov dword [rbx + BS_FIND_MATCH_IDX], 0
+.not_find:
+    cmp r12d, TE_FIELD_INPUT
+    jne .not_input
+    mov rdi, rbx
+    call layout_build
+.not_input:
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_copy(rdi=state, esi=field, edx=cut) -> eax=1 if copied
+; No selection is a strict no-op (does not touch clipboard).
+gui_field_copy:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov r14, [rsp + TE_DESC_BUF]
+    mov r15, [rsp + TE_DESC_LEN]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov ecx, [rax]
+    cmp edx, ecx
+    je .fail
+    cmp edx, ecx
+    jge .cur_ge
+    mov [rsp + 40], edx
+    mov [rsp + 44], ecx
+    jmp .range_ok
+.cur_ge:
+    mov [rsp + 40], ecx
+    mov [rsp + 44], edx
+.range_ok:
+    mov edi, [rsp + 40]
+    lea rdi, [r14 + rdi]
+    mov esi, [rsp + 44]
+    sub esi, [rsp + 40]
+    call clipboard_set_text
+    test r13d, r13d
+    jz .success
+    mov edi, r12d
+    mov rsi, r14
+    mov edx, [r15]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov r8d, [rax]
+    call te_hist_record
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_delete_sel
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_changed
+.success:
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_insert_bytes(rdi=state, esi=field, rdx=src, ecx=len) -> eax=1
+gui_field_insert_bytes:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14d, ecx
+    test r13, r13
+    jz .fail
+    test r14d, r14d
+    jle .fail
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov r15, [rsp + TE_DESC_BUF]
+    mov edi, r12d
+    mov rsi, r15
+    mov rax, [rsp + TE_DESC_LEN]
+    mov edx, [rax]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov r8d, [rax]
+    call te_hist_record
+    mov rdi, r15
+    mov rsi, [rsp + TE_DESC_LEN]
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    mov r8, r13
+    mov r9d, r14d
+    mov r10d, [rsp + TE_DESC_CAP]
+    sub rsp, 16
+    mov [rsp], r10d
+    call te_insert_text
+    add rsp, 16
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_changed
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_insert_byte(rdi=state, esi=field, edx=byte) -> eax=1
+gui_field_insert_byte:
+    mov [rel g_gui_ins_buf], dl
+    lea rdx, [rel g_gui_ins_buf]
+    mov ecx, 1
+    jmp gui_field_insert_bytes
+
+; gui_field_paste(rdi=state, esi=field, edx=which) -> eax=1 if inserted
+gui_field_paste:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov edi, r13d
+    lea rsi, [rel g_gui_clip_tmp]
+    mov edx, 16383
+    call clipboard_get
+    test eax, eax
+    jle .fail
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel g_gui_clip_tmp]
+    mov ecx, r14d
+    call gui_field_insert_bytes
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_move_key(rdi=state, esi=field, edx=key, ecx=mods) -> eax=1
+gui_field_move_key:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14d, ecx
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rsi, [rsp + TE_DESC_LEN]
+    mov esi, [rsi]              ; len
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]              ; cur
+    mov r8, [rsp + TE_DESC_ANC]
+    mov ecx, [r8]               ; anc
+
+    cmp r13d, UIKEY_HOME
+    je .home
+    cmp r13d, UIKEY_END
+    je .end
+
+    test r14d, MOD_SHIFT
+    jnz .keep_anchor
+    ; no shift: collapse selection on plain left/right
+    cmp edx, ecx
+    je .keep_anchor
+    cmp r13d, UIKEY_LEFT
+    jne .no_shift_collapse_right
+    cmp edx, ecx
+    jle .keep_anchor
+    mov edx, ecx
+    jmp .keep_anchor
+.no_shift_collapse_right:
+    cmp edx, ecx
+    jge .keep_anchor
+    mov edx, ecx
+.keep_anchor:
+    cmp r13d, UIKEY_LEFT
+    je .left
+    ; RIGHT
+    test r14d, MOD_CTRL
+    jz .right_plain
+    ; te_word_right(buf,len,pos)
+    mov edx, edx
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rsi, [rsp + TE_DESC_LEN]
+    mov esi, [rsi]
+    ; pos in edx already? reload from cursor ptr to be safe
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]
+    call te_word_right
+    jmp .have_new
+.right_plain:
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov esi, edx
+    mov rdx, [rsp + TE_DESC_LEN]
+    mov edx, [rdx]
+    call te_utf8_next
+    jmp .have_new
+.left:
+    test r14d, MOD_CTRL
+    jz .left_plain
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rsi, [rsp + TE_DESC_LEN]
+    mov esi, [rsi]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]
+    call te_word_left
+    jmp .have_new
+.left_plain:
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov esi, [rax]
+    call te_utf8_prev
+    jmp .have_new
+.home:
+    xor eax, eax
+    jmp .have_new
+.end:
+    mov rax, [rsp + TE_DESC_LEN]
+    mov eax, [rax]
+.have_new:
+    mov r15d, eax
+    mov rax, [rsp + TE_DESC_CUR]
+    mov [rax], r15d
+    test r14d, MOD_SHIFT
+    jnz .no_anchor
+    mov rax, [rsp + TE_DESC_ANC]
+    mov [rax], r15d
+.no_anchor:
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_insert_lf(rdi=state, esi=field) -> eax=1 if changed
+; Raw LF insertion (used by <textarea> Enter), preserves multi-line content.
+gui_field_insert_lf:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov r13, [rsp + TE_DESC_BUF]
+    mov r14, [rsp + TE_DESC_LEN]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov edx, [rax]
+    cmp ecx, edx
+    jne .can_change
+    mov eax, [r14]
+    cmp eax, [rsp + TE_DESC_CAP]
+    jae .fail
+.can_change:
+    ; record undo
+    mov edi, r12d
+    mov rsi, r13
+    mov edx, [r14]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov r8d, [rax]
+    call te_hist_record
+    ; delete selection if any
+    mov rdi, r13
+    mov rsi, r14
+    mov rdx, [rsp + TE_DESC_CUR]
+    mov rcx, [rsp + TE_DESC_ANC]
+    call te_delete_sel
+    mov rax, [rsp + TE_DESC_LEN]
+    mov ecx, [rax]              ; len
+    cmp ecx, [rsp + TE_DESC_CAP]
+    jae .after
+    mov r8, [rsp + TE_DESC_CUR]
+    mov edx, [r8]               ; cursor
+    ; shift [cursor..len) right by 1, backwards
+    mov r9d, ecx
+    dec r9d                     ; src = len-1
+.shift:
+    cmp r9d, edx
+    jl .ins
+    mov r10b, [r13 + r9]
+    mov [r13 + r9 + 1], r10b
+    dec r9d
+    jmp .shift
+.ins:
+    mov byte [r13 + rdx], 10
+    inc ecx
+    mov [rax], ecx
+    mov byte [r13 + rcx], 0
+    inc edx
+    mov [r8], edx
+    mov r9, [rsp + TE_DESC_ANC]
+    mov [r9], edx
+.after:
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_changed
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_handle_key(rdi=state, esi=key, edx=mods) -> eax=1 if consumed
+gui_field_handle_key:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi               ; key
+    mov r13d, edx               ; mods
+    mov rdi, rbx
+    call gui_active_field
+    test eax, eax
+    jz .not_handled
+    mov r14d, eax               ; field
+
+    ; ---- Escape ----
+    cmp r12d, UIKEY_ESCAPE
+    jne .chk_enter
+    cmp r14d, TE_FIELD_FIND
+    je .esc_find
+    cmp r14d, TE_FIELD_URL
+    je .esc_url
+    cmp r14d, TE_FIELD_INPUT
+    je .esc_input
+    ; Console/Style: delegate to devtools
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call devtools_handle_key
+    mov dword [rbx + BS_MOUSE_DRAG_FIELD], 0
+    mov rdi, rbx
+    call gui_active_field
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.esc_find:
+    mov dword [rbx + BS_FIND_OPEN], 0
+    mov dword [rbx + BS_SEL_FIELD], 0
+    mov dword [rbx + BS_MOUSE_DRAG_FIELD], 0
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.esc_url:
+    mov rdi, rbx
+    call gui_url_restore_unfocus
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.esc_input:
+    mov rdi, rbx
+    call gui_clear_focus
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+
+    ; ---- Enter ----
+.chk_enter:
+    cmp r12d, UIKEY_ENTER
+    jne .chk_updown
+    cmp r14d, TE_FIELD_FIND
+    je .enter_find
+    cmp r14d, TE_FIELD_URL
+    je .enter_url
+    cmp r14d, TE_FIELD_INPUT
+    je .enter_input
+    ; Console/Style: delegate to devtools
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call devtools_handle_key
+    test eax, eax
+    jz .not_handled
+    cmp r14d, TE_FIELD_CONSOLE
+    jne .enter_dev_ok
+    mov dword [rbx + BS_CONSOLE_CURSOR], 0
+    mov dword [rbx + BS_CONSOLE_ANCHOR], 0
+.enter_dev_ok:
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.enter_find:
+    mov edx, [rbx + BS_FIND_MATCH_CNT]
+    test edx, edx
+    jz .handled
+    mov r8d, [rbx + BS_FIND_MATCH_IDX]
+    test r13d, MOD_SHIFT
+    jnz .enter_find_prev
+    inc r8d
+    cmp r8d, edx
+    jb .enter_find_set
+    xor r8d, r8d
+    jmp .enter_find_set
+.enter_find_prev:
+    dec r8d
+    jns .enter_find_set
+    lea r8d, [edx - 1]
+.enter_find_set:
+    mov [rbx + BS_FIND_MATCH_IDX], r8d
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.enter_url:
+    sub rsp, URL_MAX_LEN
+    lea rdi, [rbx + BS_URL_BUF]
+    mov rsi, rsp
+    call normalize_input_url
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, rax
+    call browser_navigate
+    add rsp, URL_MAX_LEN
+    mov dword [rbx + BS_URL_FOCUSED], 0
+    mov dword [rbx + BS_SEL_FIELD], 0
+    mov dword [rbx + BS_MOUSE_DRAG_FIELD], 0
+    mov rdi, rbx
+    call gui_refresh_url_snap
+    ; clamp URL cursor/anchor to navigation result
+    mov eax, [rbx + BS_URL_LEN]
+    test eax, eax
+    jns .eur_l_ok
+    xor eax, eax
+.eur_l_ok:
+    cmp eax, 1022
+    jbe .eur_l_cl
+    mov eax, 1022
+.eur_l_cl:
+    mov [rbx + BS_URL_LEN], eax
+    mov byte [rbx + BS_URL_BUF + rax], 0
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_CURSOR]
+    mov edx, eax
+    call te_utf8_align
+    mov [rbx + BS_URL_CURSOR], eax
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_ANCHOR]
+    mov edx, [rbx + BS_URL_LEN]
+    call te_utf8_align
+    mov [rbx + BS_URL_ANCHOR], eax
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    jmp .handled
+.enter_input:
+    mov eax, [rbx + BS_FOCUSED_NODE]
+    test eax, eax
+    js .handled
+    mov rdx, rax
+    shl rdx, 7
+    add rdx, [rbx + BS_DOC + DOC_NODES_PTR]
+    cmp dword [rdx + NODE_TAG_ID], TAG_TEXTAREA
+    jne .enter_input_submit
+    mov rdi, rbx
+    mov esi, TE_FIELD_INPUT
+    call gui_field_insert_lf
+    jmp .handled
+.enter_input_submit:
+    mov rdi, rbx
+    mov esi, [rbx + BS_FOCUSED_NODE]
+    call browser_submit_form
+    jmp .handled
+
+    ; ---- Up / Down ----
+.chk_updown:
+    cmp r12d, UIKEY_UP
+    je .do_updown
+    cmp r12d, UIKEY_DOWN
+    je .do_updown
+    cmp r12d, UIKEY_LEFT
+    je .do_move
+    cmp r12d, UIKEY_RIGHT
+    je .do_move
+    cmp r12d, UIKEY_HOME
+    je .do_move
+    cmp r12d, UIKEY_END
+    je .do_move
+    cmp r12d, UIKEY_BACKSPACE
+    je .do_backspace
+    cmp r12d, UIKEY_DELETE
+    je .do_delete
+    cmp r12d, UIKEY_INSERT
+    je .do_insert
+    jmp .chk_ctrl
+
+.do_move:
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, r12d
+    mov ecx, r13d
+    call gui_field_move_key
+    jmp .handled
+
+.do_updown:
+    cmp r14d, TE_FIELD_CONSOLE
+    jne .handled
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call devtools_handle_key
+    jmp .handled
+
+.do_backspace:
+    xor edx, edx
+    test r13d, MOD_CTRL
+    jz .bs_go
+    mov edx, 2
+.bs_go:
+    mov rdi, rbx
+    mov esi, r14d
+    call gui_field_delete
+    jmp .handled
+
+.do_delete:
+    mov edx, 1
+    test r13d, MOD_CTRL
+    jz .del_go
+    mov edx, 3
+.del_go:
+    mov rdi, rbx
+    mov esi, r14d
+    call gui_field_delete
+    jmp .handled
+
+.do_insert:
+    test r13d, MOD_SHIFT
+    jz .ins_chk_ctrl
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    call gui_field_paste
+    jmp .handled
+.ins_chk_ctrl:
+    test r13d, MOD_CTRL
+    jz .not_handled
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    call gui_field_copy
+    jmp .handled
+
+.chk_ctrl:
+    test r13d, MOD_CTRL
+    jz .chk_printable
+    mov eax, r12d
+    cmp al, 'A'
+    jb .ctrl_norm_ok
+    cmp al, 'Z'
+    ja .ctrl_norm_ok
+    or al, 0x20
+.ctrl_norm_ok:
+    cmp al, 'a'
+    je .ctrl_a
+    cmp al, 'c'
+    je .ctrl_c
+    cmp al, 'x'
+    je .ctrl_x
+    cmp al, 'v'
+    je .ctrl_v
+    cmp al, 'z'
+    je .ctrl_z
+    cmp al, 'y'
+    je .ctrl_y
+    jmp .not_handled
+.ctrl_a:
+    mov rdi, rbx
+    mov esi, r14d
+    call gui_field_select_all
+    jmp .handled
+.ctrl_c:
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    call gui_field_copy
+    jmp .handled
+.ctrl_x:
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, 1
+    call gui_field_copy
+    jmp .handled
+.ctrl_v:
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    call gui_field_paste
+    jmp .handled
+.ctrl_z:
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    test r13d, MOD_SHIFT
+    jz .ctrl_z_go
+    mov edx, 1
+.ctrl_z_go:
+    call gui_field_undo_redo
+    jmp .handled
+.ctrl_y:
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, 1
+    call gui_field_undo_redo
+    jmp .handled
+
+.chk_printable:
+    cmp r12d, 32
+    jl .not_handled
+    cmp r12d, 126
+    jg .not_handled
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, r12d
+    call gui_field_insert_byte
+    jmp .handled
+
+.handled:
+    mov eax, 1
+    jmp .out
+.not_handled:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_offset_at(rdi=state, esi=field, edx=mouse_x) -> eax byte offset
+gui_field_offset_at:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    ; descriptor at rsp+0 (40 bytes), geom at rsp+40 (16 bytes)
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .zero
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rsp + 40]
+    call gui_field_geom
+    test eax, eax
+    jz .zero
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rax, [rsp + TE_DESC_LEN]
+    mov esi, [rax]
+    mov edx, r13d
+    sub edx, [rsp + 40]         ; mouse_x - text_x
+    add edx, [rsp + 48]         ; + scroll_px
+    xor ecx, ecx
+    cmp r12d, TE_FIELD_CONSOLE
+    je .mono
+    cmp r12d, TE_FIELD_STYLE
+    jne .flags_ok
+.mono:
+    mov ecx, LFLAG_MONO
+.flags_ok:
+    call gui_x_to_offset
+    jmp .out
+.zero:
+    xor eax, eax
+.out:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_click(rdi=state, esi=field, edx=x, ecx=y) -> eax click count
+; Applies caret/word/all selection, stores geometry and starts drag for field.
+gui_field_click:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14d, ecx
+    mov rdi, rbx
+    mov esi, r12d
+    call gui_field_store_geom
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call gui_field_offset_at
+    mov [rsp + 44], eax         ; offset
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, r12d
+    call gui_click_count
+    mov [rsp + 40], eax         ; count
+    cmp eax, 2
+    je .double
+    jae .triple
+    ; single click: caret only
+    mov rax, [rsp + TE_DESC_CUR]
+    mov ecx, [rsp + 44]
+    mov [rax], ecx
+    mov rax, [rsp + TE_DESC_ANC]
+    mov [rax], ecx
+    jmp .done_sel
+.double:
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rax, [rsp + TE_DESC_LEN]
+    mov esi, [rax]
+    mov edx, [rsp + 44]
+    call te_word_left
+    mov r15d, eax               ; start
+    mov rdi, [rsp + TE_DESC_BUF]
+    mov rax, [rsp + TE_DESC_LEN]
+    mov esi, [rax]
+    mov edx, r15d
+    call te_word_right          ; end
+    mov rcx, [rsp + TE_DESC_ANC]
+    mov [rcx], r15d
+    mov rcx, [rsp + TE_DESC_CUR]
+    mov [rcx], eax
+    jmp .done_sel
+.triple:
+    mov rax, [rsp + TE_DESC_ANC]
+    mov dword [rax], 0
+    mov rax, [rsp + TE_DESC_LEN]
+    mov ecx, [rax]
+    mov rax, [rsp + TE_DESC_CUR]
+    mov [rax], ecx
+.done_sel:
+    mov [rbx + BS_SEL_FIELD], r12d
+    mov [rbx + BS_MOUSE_DRAG_FIELD], r12d
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    mov eax, [rsp + 40]
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_field_drag_to(rdi=state, esi=field, edx=mouse_x)
+gui_field_drag_to:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call gui_field_offset_at
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .done
+    mov rax, [rsp + TE_DESC_CUR]
+    mov [rax], r15d
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; gui_publish_primary(rdi=state, esi=field) -> eax=1 if selection published
+gui_publish_primary:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12d, esi
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, rsp
+    call gui_get_field
+    test eax, eax
+    jz .fail
+    mov rax, [rsp + TE_DESC_CUR]
+    mov edx, [rax]
+    mov rax, [rsp + TE_DESC_ANC]
+    mov ecx, [rax]
+    cmp edx, ecx
+    je .fail
+    cmp edx, ecx
+    jge .ge
+    mov [rsp + 40], edx
+    mov [rsp + 44], ecx
+    jmp .go
+.ge:
+    mov [rsp + 40], ecx
+    mov [rsp + 44], edx
+.go:
+    mov rsi, [rsp + TE_DESC_BUF]
+    mov eax, [rsp + 40]
+    add rsi, rax
+    mov edx, [rsp + 44]
+    sub edx, [rsp + 40]
+    mov edi, 1                  ; PRIMARY
+    call clipboard_set
+    mov eax, 1
+    jmp .out
+.fail:
+    xor eax, eax
+.out:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     pop rbx
     ret
