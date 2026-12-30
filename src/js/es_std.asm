@@ -1114,6 +1114,16 @@ s_bottom:           db "bottom", 0
 s_width:            db "width", 0
 s_height:           db "height", 0
 s_childList:        db "childList", 0
+s_clientWidth:      db "clientWidth", 0
+s_clientHeight:     db "clientHeight", 0
+s_offsetWidth:      db "offsetWidth", 0
+s_offsetHeight:     db "offsetHeight", 0
+s_scrollWidth:      db "scrollWidth", 0
+s_scrollHeight:     db "scrollHeight", 0
+s_offsetTop:        db "offsetTop", 0
+s_offsetLeft:       db "offsetLeft", 0
+s_scrollTop:        db "scrollTop", 0
+s_scrollLeft:       db "scrollLeft", 0
 s_attributes:       db "attributes", 0
 s_characterData:    db "characterData", 0
 s_parseFromString:  db "parseFromString", 0
@@ -17402,6 +17412,8 @@ es_dom_get_prop:
     mov r9, [r8 + DOC_NODES_PTR]
     movsxd rax, r12d
     shl rax, 7
+    cmp dword [r9 + rax + NODE_TYPE], NODE_FRAGMENT
+    je .gc_self
     cmp dword [r9 + rax + NODE_TAG_ID], TAG_TEMPLATE
     jne .g_attrs
     mov rdi, rbx
@@ -17460,6 +17472,90 @@ es_dom_get_prop:
     mov [r15 + VAL_DATA], rax
     jmp .hit
 .g_attrs2:
+    ; Standard DOM layout geometry metrics (pre-layout viewport defaults so responsive components mount cleanly)
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_clientWidth]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jnz .g_geom_w
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_offsetWidth]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jnz .g_geom_w
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_scrollWidth]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jnz .g_geom_w
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_clientHeight]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jnz .g_geom_h
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_offsetHeight]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jnz .g_geom_h
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_scrollHeight]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jnz .g_geom_h
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_offsetTop]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jnz .g_geom_0
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_offsetLeft]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jnz .g_geom_0
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_scrollTop]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jnz .g_geom_0
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_scrollLeft]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .g_attrs_real
+.g_geom_0:
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov qword [r15 + VAL_DATA], 0
+    jmp .hit
+.g_geom_w:
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov qword [r15 + VAL_DATA], 1280
+    jmp .hit
+.g_geom_h:
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov qword [r15 + VAL_DATA], 800
+    jmp .hit
+.g_attrs_real:
     mov rdi, r13
     mov rsi, r14
     lea rdx, [rel s_attributes]
@@ -17989,15 +18085,42 @@ es_dom_method:
     lea rdx, [rsp + 16]
     lea rcx, [rsp + 24]
     call val_to_str
+    ; Capture old attribute value before dom_set_attr for Custom Element attributeChangedCallback!
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
     mov rdi, [rbx + VM_DOC]
-    mov esi, [rsp + 32]
-    mov rdx, [rsp]
-    mov rcx, [rsp + 8]
-    mov r8, [rsp + 16]
-    mov r9, [rsp + 24]
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jnz .dsa_old_ok
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
+.dsa_old_ok:
+    mov rdi, [rbx + VM_DOC]
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    mov r8, [rsp + 16 + 16]
+    mov r9, [rsp + 16 + 24]
     call dom_set_attr
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    ; Fire Custom Element attributeChangedCallback(name, oldVal, newVal)
+    mov rdi, rbx
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    mov r8, [rsp]
+    mov r9, [rsp + 8]
+    push qword [rsp + 16 + 24]
+    push qword [rsp + 24 + 16]
+    call es_ce_on_attr
+    add rsp, 32
     jmp .handled
 
 .dm_insbef:
@@ -18201,10 +18324,21 @@ es_dom_method:
     lea r11, [r10 + rdx + ATTR_NEXT]
     jmp .dra_l
 .dra_un:
+    ; Capture old attribute value before unlinking for Custom Element attributeChangedCallback(name, oldVal, null)
+    mov r8, [r10 + rdx + ATTR_VAL_PTR]
+    mov r9, [r10 + rdx + ATTR_VAL_LEN]
     mov eax, [r10 + rdx + ATTR_NEXT]
     mov [r11], eax
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, [rsp + 32]
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    push qword 0                ; new_l = 0
+    push qword 0                ; new_p = 0 -> null!
+    call es_ce_on_attr
+    add rsp, 16
     jmp .handled
 
 .dm_hasattr:
@@ -18276,15 +18410,42 @@ es_dom_method:
     lea rdx, [rsp + 16]
     lea rcx, [rsp + 24]
     call val_to_str
+    ; Capture old attribute value before dom_set_attr for Custom Element attributeChangedCallback!
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
     mov rdi, [rbx + VM_DOC]
-    mov esi, [rsp + 32]
-    mov rdx, [rsp]
-    mov rcx, [rsp + 8]
-    mov r8, [rsp + 16]
-    mov r9, [rsp + 24]
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jnz .dsans_old_ok
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
+.dsans_old_ok:
+    mov rdi, [rbx + VM_DOC]
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    mov r8, [rsp + 16 + 16]
+    mov r9, [rsp + 16 + 24]
     call dom_set_attr
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    ; Fire Custom Element attributeChangedCallback(name, oldVal, newVal)
+    mov rdi, rbx
+    mov esi, [rsp + 16 + 32]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 16 + 8]
+    mov r8, [rsp]
+    mov r9, [rsp + 8]
+    push qword [rsp + 16 + 24]
+    push qword [rsp + 24 + 16]
+    call es_ce_on_attr
+    add rsp, 32
     jmp .handled
 
 .dm_remns:
@@ -18587,39 +18748,30 @@ es_dom_method:
     mov [r13 + VAL_DATA], rax
     jmp .handled
 .dqs_normal:
-    mov rdi, [rbx + VM_DOC]
-    mov rsi, [rsp]
-    mov rdx, [rsp + 8]
-    lea rcx, [r12 + PF_SCRATCH]
-    mov r8d, 256
-    call es_qsa_split
-    mov r14, rax
-    xor ecx, ecx
-.dqs_l:
-    cmp rcx, r14
-    jae .handled
-    mov eax, [r12 + PF_SCRATCH + rcx*4]
-    cmp eax, [rsp + 32]
-    je .dqs_n
-    mov r8d, eax
-    mov r9, [rbx + VM_DOC]
-    mov r10, [r9 + DOC_NODES_PTR]
-.dqs_up:
-    test r8d, r8d
-    js .dqs_n
-    cmp r8d, [rsp + 32]
-    je .dqs_hit
-    movsxd rdx, r8d
-    shl rdx, 7
-    mov r8d, [r10 + rdx + NODE_PARENT]
-    jmp .dqs_up
-.dqs_hit:
-    mov dword [r13 + VAL_TYPE], JVT_NODE
-    mov [r13 + VAL_DATA], rax
+    ; Walk this element/ShadowRoot/DocumentFragment's own subtree (works on attached, detached, and Shadow DOM!)
+    mov rdi, rbx
+    mov esi, 2
+    call vm_harr_new
+    test eax, eax
+    js .handled
+    mov r14d, eax               ; temp arr_id
+    mov rdi, rbx
+    mov esi, [rsp + 32]
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    mov r8d, r14d
+    mov r9d, 1                  ; max_count = 1
+    call es_dom_qsa_subtree
+    mov rax, r14
+    shl rax, 5
+    cmp dword [rbx + VM_ARRS_OFF + rax + HARR_LEN], 0
+    je .handled
+    mov rdi, rbx
+    mov esi, r14d
+    xor edx, edx
+    mov rcx, r13
+    call vm_harr_get
     jmp .handled
-.dqs_n:
-    inc rcx
-    jmp .dqs_l
 
 .dm_getroot:
     mov rdi, r14
@@ -21927,12 +22079,19 @@ es_ce_on_attr:
     lea rdi, [rsp + VAL_SIZE]
     call val_set_js_null
 .oa_new:
-    ; args[2] = newVal ([rbp+16] = new_p, [rbp+24] = new_l)
+    ; args[2] = newVal ([rbp+16] = new_p, [rbp+24] = new_l; 0 -> null!)
+    cmp qword [rbp + 16], 0
+    je .oa_new_null
     mov dword [rsp + 2*VAL_SIZE + VAL_TYPE], JVT_STR
     mov rax, [rbp + 16]
     mov [rsp + 2*VAL_SIZE + VAL_DATA], rax
     mov rax, [rbp + 24]
     mov [rsp + 2*VAL_SIZE + VAL_LEN], rax
+    jmp .oa_do_call
+.oa_new_null:
+    lea rdi, [rsp + 2*VAL_SIZE]
+    call val_set_js_null
+.oa_do_call:
     mov dword [rsp + 96 + VAL_TYPE], JVT_NODE
     mov [rsp + 96 + VAL_DATA], r12
     mov qword [rsp + 96 + VAL_LEN], 0

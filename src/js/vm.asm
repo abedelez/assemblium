@@ -1040,6 +1040,10 @@ g_last_cat_len:     resq 1
 g_last_cat_cap:     resq 1
 global g_js_trace
 g_js_trace:         resd 1
+g_js_drain_deadline: resq 1
+g_js_timed_out:     resd 1
+g_scp0_buckets:     resd 8192
+g_scp0_next:        resd 65536
 
 section .data
 global g_js_jit_enabled, g_js_jit_used
@@ -1108,11 +1112,17 @@ js_vm_init:
     call vm_arena_alloc
     mov [r12 + VM_SCOPES_OFF + SCP_VARS_PTR], rax
     mov [rbx + DOC_JS_VM_PTR], r12
-    ; Reset built-in JVT_OBJ expando table to -1
+    ; Reset built-in JVT_OBJ expando table and Scope 0 hash buckets to -1
     lea rdi, [rel g_builtin_obj_expando]
     mov ecx, 128
     mov eax, -1
     rep stosd
+    lea rdi, [rel g_scp0_buckets]
+    mov ecx, 8192
+    mov eax, -1
+    rep stosd
+    mov qword [rel g_js_drain_deadline], 0
+    mov dword [rel g_js_timed_out], 0
     ; Initialize ES2022+ stdlib, window HOBJ, prototypes & Symbols
     mov rdi, r12
     call es_init_vm
@@ -1939,22 +1949,12 @@ val_to_str:
 vm_hobj_new:
     push rbx
     mov rbx, rdi
-    ; First try sequential allocation if < VM_MAX_OBJS
+    ; Sequential allocation if < VM_MAX_OBJS (GC is bump-only, so no dead O(N) free scan!)
     mov eax, [rbx + VM_OBJ_COUNT]
     cmp eax, VM_MAX_OBJS
-    jae .scan_free
+    jae .oom
     inc dword [rbx + VM_OBJ_COUNT]
     jmp .init
-.scan_free:
-    xor eax, eax
-.sf_l:
-    cmp eax, VM_MAX_OBJS
-    jae .oom
-    imul rcx, rax, HOBJ_SIZE
-    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ACTIVE
-    jz .init
-    inc eax
-    jmp .sf_l
 .init:
     imul rcx, rax, HOBJ_SIZE
     lea rdx, [rbx + VM_OBJS_OFF + rcx]
@@ -3315,21 +3315,10 @@ vm_harr_new:
 .cap_ok:
     mov eax, [rbx + VM_ARR_COUNT]
     cmp eax, VM_MAX_ARRS
-    jae .scan_free
+    jae .oom
     mov r13d, eax
     inc dword [rbx + VM_ARR_COUNT]
     jmp .alloc_arr
-.scan_free:
-    xor r13d, r13d
-.sf_a:
-    cmp r13d, VM_MAX_ARRS
-    jae .oom
-    mov rcx, r13
-    shl rcx, 5
-    test dword [rbx + VM_ARRS_OFF + rcx + HARR_FLAGS], 1
-    jz .alloc_arr
-    inc r13d
-    jmp .sf_a
 .alloc_arr:
     imul rsi, r12, VAL_SIZE
     mov rdi, rbx
@@ -3743,9 +3732,26 @@ js_lex_next:
     push r15
     mov rbx, rdi
 
+    ; Sticky timeout abort: once deadline expires, abort every JS token immediately!
+    cmp dword [rel g_js_timed_out], 0
+    jne .steps_hit
     inc dword [rbx + VM_STEPS]
     cmp dword [rbx + VM_STEPS], VM_MAX_STEPS
-    jbe .steps_ok
+    ja .steps_hit
+    ; Enforce wall-clock execution deadline inside long-running JS loops (checked every 1024 tokens)
+    test dword [rbx + VM_STEPS], 1023
+    jnz .steps_ok
+    mov rax, [rel g_js_drain_deadline]
+    test rax, rax
+    jz .steps_ok
+    call sys_now_us
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    cmp rax, [rel g_js_drain_deadline]
+    jb .steps_ok
+    mov dword [rel g_js_timed_out], 1
+.steps_hit:
     mov rdi, rbx
     lea rsi, [rel err_steps]
     call vm_set_error
@@ -5374,6 +5380,25 @@ vm_scope_ensure:
     pop rbx
     ret
 
+; Internal: vm_hash_str13(rdi=ptr, rsi=len) -> eax = 13-bit FNV-1a bucket (0..8191)
+vm_hash_str13:
+    mov eax, 2166136261
+    xor ecx, ecx
+.hs_l:
+    cmp rcx, rsi
+    jae .hs_d
+    movzx edx, byte [rdi + rcx]
+    xor eax, edx
+    imul eax, 16777619
+    inc rcx
+    jmp .hs_l
+.hs_d:
+    mov edx, eax
+    shr edx, 13
+    xor eax, edx
+    and eax, 8191
+    ret
+
 ; vm_find_var(rdi=vm, rsi=name, rdx=len) -> rax = JsVar* or 0 (walks lexical scope chain!)
 vm_find_var:
     push rbx
@@ -5396,6 +5421,45 @@ vm_find_var:
     lea r8, [rbx + VM_SCOPES_OFF + rax]
     mov ecx, [r8 + SCP_COUNT]
     mov r9, [r8 + SCP_VARS_PTR]
+    ; O(1) hash lookup for global Scope 0 when count <= 65536!
+    test r14d, r14d
+    jnz .var_l
+    cmp ecx, 65536
+    ja .var_l
+    mov rdi, r12
+    mov rsi, r13
+    call vm_hash_str13
+    lea rdx, [rel g_scp0_buckets]
+    mov ecx, [rdx + rax * 4]
+.vf0_hl:
+    test ecx, ecx
+    js .not_found
+    mov rax, rcx
+    shl rax, 6
+    lea r10, [r9 + rax]
+    cmp [r10 + VAR_NAME_LEN], r13d
+    jne .vf0_hn
+    push rcx
+    push r9
+    push r10
+    lea rdi, [r10 + VAR_NAME]
+    cmp r13, 31
+    jbe .vf0_in
+    mov rdi, [r10 + VAR_NAME]
+.vf0_in:
+    mov rsi, r13
+    mov rdx, r12
+    mov rcx, r13
+    call str_eq
+    pop r10
+    pop r9
+    pop rcx
+    test eax, eax
+    jnz .found
+.vf0_hn:
+    lea rdx, [rel g_scp0_next]
+    mov ecx, [rdx + rcx * 4]
+    jmp .vf0_hl
 .var_l:
     test ecx, ecx
     jz .next_scope
@@ -5465,6 +5529,45 @@ vm_decl_var_in_scope:
     lea r15, [rbx + VM_SCOPES_OFF + rax] ; scope*
     mov ecx, [r15 + SCP_COUNT]
     mov r9, [r15 + SCP_VARS_PTR]
+    ; O(1) hash check for global Scope 0!
+    test esi, esi
+    jnz .chk
+    cmp ecx, 65536
+    ja .chk
+    mov rdi, r12
+    mov rsi, r13
+    call vm_hash_str13
+    lea rdx, [rel g_scp0_buckets]
+    mov ecx, [rdx + rax * 4]
+.chk0_hl:
+    test ecx, ecx
+    js .create
+    mov rax, rcx
+    shl rax, 6
+    lea r10, [r9 + rax]
+    cmp [r10 + VAR_NAME_LEN], r13d
+    jne .chk0_hn
+    push rcx
+    push r9
+    push r10
+    lea rdi, [r10 + VAR_NAME]
+    cmp r13, 31
+    jbe .chk0_in
+    mov rdi, [r10 + VAR_NAME]
+.chk0_in:
+    mov rsi, r13
+    mov rdx, r12
+    mov rcx, r13
+    call str_eq
+    pop r10
+    pop r9
+    pop rcx
+    test eax, eax
+    jnz .found_exist
+.chk0_hn:
+    lea rdx, [rel g_scp0_next]
+    mov ecx, [rdx + rcx * 4]
+    jmp .chk0_hl
 .chk:
     test ecx, ecx
     jz .create
@@ -5506,6 +5609,24 @@ vm_decl_var_in_scope:
     js .done
     mov eax, [r15 + SCP_COUNT]
     inc dword [r15 + SCP_COUNT]
+    ; Insert into Scope 0 O(1) hash bucket if this is global Scope 0 and idx < 65536
+    lea rcx, [rbx + VM_SCOPES_OFF]
+    cmp r15, rcx
+    jne .cr_no_hash
+    cmp eax, 65536
+    jae .cr_no_hash
+    push rax
+    mov rdi, r12
+    mov rsi, r13
+    call vm_hash_str13
+    pop rcx                     ; new var index
+    lea rdx, [rel g_scp0_buckets]
+    mov r8d, [rdx + rax * 4]
+    lea r9, [rel g_scp0_next]
+    mov [r9 + rcx * 4], r8d
+    mov [rdx + rax * 4], ecx
+    mov rax, rcx
+.cr_no_hash:
     shl rax, 6
     mov r10, [r15 + SCP_VARS_PTR]
     add r10, rax
@@ -7862,9 +7983,13 @@ js_call_fn:
     jmp .body_end
 
 .run_arrow_expr:
+    ; Evaluate into stack-local scratch JsVal [rsp+160] so nested arrow calls cannot clobber LHS via VM_RET_VAL!
     mov rdi, rbx
-    lea rsi, [rbx + VM_RET_VAL]
+    lea rsi, [rsp + 160]
     call js_parse_expr
+    lea rdi, [rbx + VM_RET_VAL]
+    lea rsi, [rsp + 160]
+    call val_copy
     mov dword [rbx + VM_RETURNING], 1
 
 .body_end:
@@ -8169,6 +8294,12 @@ js_parse_func_lit:
     mov rdi, r12
     call val_set_null
 
+    ; Generator function* syntax: consume optional '*'
+    cmp dword [rbx + VM_TOK_KIND], TOK_STAR
+    jne .chk_fname
+    mov rdi, rbx
+    call js_lex_next
+.chk_fname:
     cmp dword [rbx + VM_TOK_KIND], TOK_IDENT
     jne .params
     mov rax, [rbx + VM_TOK_PTR]
@@ -11981,18 +12112,6 @@ js_parse_primary:
     mov rdx, r14
     mov rcx, r12
     call vm_resolve_builtin
-    test eax, eax
-    jnz .done
-
-    ; 4. Fallback to named functions table
-    mov rdi, rbx
-    mov rsi, r13
-    mov rdx, r14
-    call vm_find_func
-    test rax, rax
-    js .done
-    mov dword [r12 + VAL_TYPE], JVT_FN
-    mov [r12 + VAL_DATA], rax
 
 .done:
     add rsp, 96
@@ -19617,22 +19736,10 @@ js_parse_stmt:
     mov rdi, [r8 + HOBJ_PROPS_PTR]
     mov r9, [rdi + rax + PROP_KEY_PTR]
     mov r10, [rdi + rax + PROP_KEY_LEN]
-    ; Skip internal __proto__ / __ctor__ / __super__
-    cmp r10, 9
-    jne .fio_ih_p
-    push rcx
-    push r8
-    push r9
-    push r10
+    ; Skip VM-internal metadata keys (__proto__, __ptgt__, __ctor__, __super__, etc.)
     mov rdi, r9
-    mov rsi, 9
-    lea rdx, [rel s_dunder_proto]
-    mov ecx, 9
-    call str_eq
-    pop r10
-    pop r9
-    pop r8
-    pop rcx
+    mov rsi, r10
+    call vm_is_internal_key
     test eax, eax
     jnz .fio_ih_n
 .fio_ih_p:
@@ -20280,6 +20387,9 @@ js_parse_stmt:
     call js_lex_next
     jmp .try_chk_catch
 .try_handle_err:
+    ; Never catch wall-clock deadline aborts in JS try/catch — unwind straight out!
+    cmp dword [rel g_js_timed_out], 0
+    jne .done
     mov r14d, 1                 ; caught = 1
     cmp eax, 2
     je .try_got_tval
@@ -21041,6 +21151,21 @@ js_drain_short_timers:
     add rax, r12
     mov [r15 + TMR_DUE_MS], rax
 .dst_fire:
+    ; Respect bounded overall js_run_scripts deadline so background telemetry timers cannot hang startup
+    cmp dword [rel g_js_timed_out], 0
+    jne .dst_done
+    mov rax, [rel g_js_drain_deadline]
+    test rax, rax
+    jz .dst_fire_go
+    call sys_now_us
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    cmp rax, [rel g_js_drain_deadline]
+    jb .dst_fire_go
+    mov dword [rel g_js_timed_out], 1
+    jmp .dst_done
+.dst_fire_go:
     mov dword [rbx + VM_STEPS], 0
     mov dword [rbx + VM_ERROR], 0
     mov dword [rbx + VM_SKIPPING], 0
@@ -21113,6 +21238,8 @@ js_scan_and_run_scripts:
     xor r13d, r13d
 
 .loop:
+    cmp dword [rel g_js_timed_out], 0
+    jne .done
     mov eax, r12d
     test eax, eax
     jns .have_lim
@@ -21447,6 +21574,16 @@ js_run_scripts:
     call mem_zero
     mov dword [r14 + VM_READY_STATE], 0
 
+    ; Arm wall-clock deadline (22s) BEFORE running any page scripts so no JS loop can ever hang!
+    mov dword [rel g_js_timed_out], 0
+    call sys_now_us
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    mov [rsp], rax              ; start_ms
+    add rax, 22000
+    mov [rel g_js_drain_deadline], rax
+
     ; 1. Run all initial document <script> elements
     mov rdi, rbx
     mov esi, [rbx + DOC_NODE_COUNT]
@@ -21471,12 +21608,7 @@ js_run_scripts:
     mov rdi, r14
     call vm_drain_microtasks
 
-    ; 3. Bounded startup event-loop drain (up to 48 iters / max 1500 ms elapsed)
-    call sys_now_us
-    xor edx, edx
-    mov ecx, 1000
-    div rcx
-    mov [rsp], rax              ; start_ms
+    ; 3. Bounded startup event-loop drain (reuses the 22s wall-clock deadline armed at start of js_run_scripts)
     mov dword [rsp + 8], 0      ; iter = 0
     mov dword [rsp + 12], 0     ; raf_fired = 0
 
@@ -21489,7 +21621,7 @@ js_run_scripts:
     div rcx
     mov r15, rax                ; now_ms
     sub rax, [rsp]
-    cmp rax, 35000              ; bounded 35s cap for large SPA bundles (exits immediately when idle!)
+    cmp rax, 22000              ; bounded 22s cap for large SPA bundles (exits immediately when idle!)
     jae .after_drain
 
     mov dword [rsp + 16], 0     ; activity = 0
@@ -21558,7 +21690,7 @@ js_run_scripts:
     div rcx
     mov r15, rax
     sub rax, [rsp]
-    cmp rax, 35000
+    cmp rax, 22000
     jae .done
     mov dword [rsp + 16], 0
     mov rdi, rbx
@@ -21583,6 +21715,8 @@ js_run_scripts:
     jmp .post_load
 
 .done:
+    mov qword [rel g_js_drain_deadline], 0
+    mov dword [rel g_js_timed_out], 0
     cmp dword [rel g_js_trace], 0
     je .ret_clean
     test r14, r14
@@ -24771,6 +24905,21 @@ vm_drain_microtasks:
 .loop:
     cmp dword [rsp + 56], 0
     je .done
+    cmp dword [rel g_js_timed_out], 0
+    jne .done
+    ; Respect overall JS wall-clock deadline during microtask drains too
+    mov rax, [rel g_js_drain_deadline]
+    test rax, rax
+    jz .mt_dl_ok
+    call sys_now_us
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    cmp rax, [rel g_js_drain_deadline]
+    jb .mt_dl_ok
+    mov dword [rel g_js_timed_out], 1
+    jmp .done
+.mt_dl_ok:
     dec dword [rsp + 56]
     mov eax, [rbx + VM_MT_HEAD]
     cmp eax, [rbx + VM_MT_TAIL]

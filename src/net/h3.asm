@@ -723,8 +723,8 @@ qpack_decode_block:
 ; ----------------------------------------------------------------------------
 %define H3_START_US     48      ; qword
 %define H3_URL_PTR      56      ; qword
+%define H3_INSECURE     60      ; dword
 %define H3_METHOD       64      ; dword
-%define H3_INSECURE     68      ; dword
 %define H3_POST_BODY    72      ; qword
 %define H3_POST_LEN     80      ; qword
 %define H3_RESP         88      ; qword
