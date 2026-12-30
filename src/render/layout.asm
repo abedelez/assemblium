@@ -3657,9 +3657,9 @@ lay_layout_flex:
     mov r14d, [r8 + r12 * 4]    ; key_node
     lea r9, [rbp - 2048]
     mov r15d, [r9 + r12 * 4]    ; key_ord
-    lea r13d, [r12d - 1]        ; j = i - 1
+    lea r13, [r12 - 1]          ; j = i - 1 (signed 64-bit for scaled addressing)
 .sort_inner:
-    test r13d, r13d
+    test r13, r13
     js .sort_put
     cmp [r9 + r13 * 4], r15d
     jle .sort_put
@@ -3667,7 +3667,7 @@ lay_layout_flex:
     mov [r8 + r13 * 4 + 4], eax
     mov eax, [r9 + r13 * 4]
     mov [r9 + r13 * 4 + 4], eax
-    dec r13d
+    dec r13
     jmp .sort_inner
 .sort_put:
     mov [r8 + r13 * 4 + 4], r14d
