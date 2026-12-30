@@ -92,6 +92,8 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 section .bss
 align 8
 g_flt_left_w:       resd 1
+g_flex_ie:          resd 1      ; end of in-flow items / hits of the last flex container
+g_flex_he:          resd 1
 g_flt_left_end_y:   resd 1
 g_flt_right_w:      resd 1
 g_flt_right_end_y:  resd 1
@@ -3732,6 +3734,46 @@ lay_layout_flex:
     cmp ecx, FLEX_ALIGN_END
     jne .col_next_k
 .col_al_do:
+    ; An item with an explicit CSS width is a box of that width: align the box, not its text
+    ; (text extent would move a width:100% item). Auto margins on both sides already centre it.
+    push rcx
+    push rcx
+    mov edi, r15d
+    call css_get_ext
+    mov rdi, rax
+    pop rcx
+    pop rcx
+    test rdi, rdi
+    jz .col_scan
+    movzx eax, byte [rdi + CE_EXTRA_FLAGS]
+    and eax, (CEEF_ML_AUTO | CEEF_MR_AUTO)
+    cmp eax, (CEEF_ML_AUTO | CEEF_MR_AUTO)
+    je .col_next_k
+    push rcx
+    push rcx
+    mov esi, [rbp - 76]
+    call lay_resolve_width      ; rdi kept; eax = content width or 0 (auto)
+    pop rcx
+    pop rcx
+    test eax, eax
+    jle .col_scan
+    movsxd rdx, r15d
+    shl rdx, 7
+    add rdx, [rbx + LCTX_NODES]
+    test dword [rdx + NODE_FLAGS], NFLAG_BOX_BORDER
+    jnz .col_bw_m
+    add eax, [rdx + NODE_STYLE_P_LEFT]
+    add eax, [rdx + NODE_STYLE_P_RIGHT]
+    add eax, [rdi + CE_BL_W]
+    add eax, [rdi + CE_BR_W]
+.col_bw_m:
+    add eax, [rdx + NODE_STYLE_M_LEFT]
+    add eax, [rdx + NODE_STYLE_M_RIGHT]
+    add eax, [rbp - 68]         ; box right edge = orig_left + margin box width
+    mov edx, eax
+    mov r10, [rbx + LCTX_LAY]
+    jmp .col_mr_done
+.col_scan:
     ; Find actual bounding right X of child items [r12d .. iend)
     mov r10, [rbx + LCTX_LAY]
     mov r8d, [r10 + LAY_ITEM_COUNT]
@@ -4596,6 +4638,12 @@ lay_layout_flex:
     mov ecx, [rbp - 112]
     mov [rax + LITEM_NODE_IDX], ecx
 .walk_abs_go:
+    ; Remember where in-flow content ends: justify-content (in lay_walk_node) must not move abs children
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbp - 2116], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbp - 2120], ecx
     ; Lay out any deferred position:absolute/fixed children inside this flex container
     xor r12d, r12d
 .abs_loop:
@@ -4608,6 +4656,10 @@ lay_layout_flex:
     jmp .abs_loop
 
 .restore_bounds:
+    mov eax, [rbp - 2116]
+    mov [rel g_flex_ie], eax
+    mov eax, [rbp - 2120]
+    mov [rel g_flex_he], eax
     mov eax, [rbp - 116]
     cmp eax, [rbx + LCTX_STF_MAX_R]
     jle .rb_set
@@ -12446,6 +12498,37 @@ lay_walk_node:
 .sync_cur_y:
     mov eax, [rsp + 56]
     add eax, ecx
+    ; justify-content center/end on a column flex box taller than its content (height, min-height,
+    ; 100vh): the lines were stacked from the top, so move them down by the free space.
+    cmp dword [rsp + 324], 1
+    jne .sc_set
+    movzx edx, byte [r13 + NODE_STYLE_FLEX_DIR]
+    cmp edx, FLEX_DIR_COL       ; reverse bit set -> not handled
+    jne .sc_set
+    movzx esi, byte [r13 + NODE_STYLE_FLEX_JUST]
+    mov edx, eax
+    sub edx, [rbx + LCTX_CUR_Y] ; free space below the stacked content
+    jle .sc_set
+    cmp esi, FLEX_JUST_CENTER
+    jne .sc_chk_end
+    shr edx, 1
+    jmp .sc_shift
+.sc_chk_end:
+    cmp esi, FLEX_JUST_END
+    jne .sc_set
+.sc_shift:
+    push rax
+    push rcx
+    mov r9d, edx                ; dy
+    xor r8d, r8d                ; dx
+    mov edi, [rsp + 16 + 284]   ; children_istart (two pushes above)
+    mov esi, [rel g_flex_ie]
+    mov edx, [rsp + 16 + 164]   ; hstart
+    mov ecx, [rel g_flex_he]
+    call lay_shift_range
+    pop rcx
+    pop rax
+.sc_set:
     mov [rbx + LCTX_CUR_Y], eax
 
 .patch_h_ready:

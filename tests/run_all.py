@@ -836,6 +836,47 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def _same(a, b, what):
+    assert a.size == b.size and a.tobytes() == b.tobytes(), f"{what}: images differ"
+
+
+def test_layout_flex_column_justify_align():
+    # A column flex box with a definite height: justify-content centers / ends the lines, and
+    # align-items:center centers a box by its CSS width, not by the extent of its text.
+    head = "<!DOCTYPE html><html><head><style>body{margin:0;font:16px sans-serif}.m{height:300px;width:400px;box-sizing:border-box}" \
+           ".b{width:100px;height:40px;background:#c33}"
+    flex = ".m{display:flex;flex-direction:column;%s}</style></head><body><div class=m><div class=b></div></div></body></html>"
+    blk = ".m{padding-top:%dpx;%s}</style></head><body><div class=m><div class=b></div></div></body></html>"
+    # justify-content:center == padding-top (300-40)/2 ; flex-end == padding-top 260
+    _same(_shot_html(head + flex % "justify-content:center"), _shot_html(head + blk % (130, "")), "justify-content:center")
+    _same(_shot_html(head + flex % "justify-content:flex-end"), _shot_html(head + blk % (260, "")), "justify-content:flex-end")
+    # align-items:center + explicit width: the 100px box is centered in 400px -> margin 0 auto
+    _same(_shot_html(head + flex % "align-items:center"),
+          _shot_html(head + ".b{margin:0 auto}.m{}</style></head><body><div class=m><div class=b></div></div></body></html>"),
+          "align-items:center, width:100px")
+    # align-items:center + width:100% text item must stay at the left edge, like a normal block
+    t_flex = head + ".m{display:flex;flex-direction:column;align-items:center}.t{width:100%}</style></head><body><div class=m><div class=t>left text</div></div></body></html>"
+    t_blk = head + ".t{width:100%}</style></head><body><div class=m><div class=t>left text</div></div></body></html>"
+    _same(_shot_html(t_flex), _shot_html(t_blk), "align-items:center, width:100% text")
+    # absolutely positioned child is not moved by justify-content
+    ab = head + ".m{display:flex;flex-direction:column;justify-content:center;position:relative}.a{position:absolute;top:0;left:0;width:20px;height:20px;background:#0a0}</style></head><body><div class=m><div class=b></div><div class=a></div></div></body></html>"
+    im = _shot_html(ab)
+    assert im.getpixel((5, 5)) == (0, 170, 0), f"abs child moved: {im.getpixel((5, 5))}"
+    print("[PASS] Layout: column flex justify-content (center/end), align-items by box width, abs child kept")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.10.1 Test Suite ===")
     test_authenticity()
@@ -874,4 +915,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_layout_flex_column_justify_align()
     print("=== ALL TESTS PASSED ===")
