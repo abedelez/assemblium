@@ -24,7 +24,7 @@ extern http_fetch, http_fetch_batch_same_origin, http_fetch_parallel, http_respo
 extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_headers
 extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
 extern serve_run_loop
-extern browser_submit_form
+extern browser_submit_form, arena_alloc, dom_get_text_content
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector, dom_toggle_checked
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
@@ -5051,6 +5051,46 @@ gui_handle_event:
     jl .chk_js_keydown
     cmp eax, UIKEY_ESCAPE
     je .unfocus_all
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    cmp dword [rdx + NODE_TAG_ID], TAG_TEXTAREA
+    jne .in_not_ta
+    ; textarea: edit the same 256-byte buffer as <input>, filled from its text on first key; Enter adds a line break
+    cmp qword [rdx + NODE_INPUT_BUF], 0
+    jne .ta_ready
+    sub rsp, 16
+    mov [rsp], eax
+    lea rdi, [r12 + BS_DOC + DOC_ARENA]
+    mov esi, 256
+    call arena_alloc
+    test rax, rax
+    jz .ta_nobuf
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    mov [rdx + NODE_INPUT_BUF], rax
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    mov rdx, rax
+    mov ecx, 250
+    call dom_get_text_content
+    mov rdx, r13
+    shl rdx, 7
+    add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+    mov [rdx + NODE_INPUT_LEN], eax
+    mov eax, [rsp]
+    add rsp, 16
+    jmp .ta_ready
+.ta_nobuf:
+    add rsp, 16
+    jmp .cont
+.ta_ready:
+    cmp eax, UIKEY_ENTER
+    jne .in_edit
+    mov eax, 10
+    jmp .in_edit_buf
+.in_not_ta:
     cmp eax, UIKEY_ENTER
     jne .in_edit
     mov rdi, r12
@@ -5061,6 +5101,7 @@ gui_handle_event:
     mov rdx, r13
     shl rdx, 7
     add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
+.in_edit_buf:
     mov r8, [rdx + NODE_INPUT_BUF]
     test r8, r8
     jz .chk_js_keydown
@@ -5077,10 +5118,13 @@ gui_handle_event:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 .in_char:
+    cmp eax, 10
+    je .in_ins
     cmp eax, 32
     jl .cont
     cmp eax, 126
     jg .cont
+.in_ins:
     mov r9d, [rdx + NODE_INPUT_LEN]
     cmp r9d, 250
     jae .cont

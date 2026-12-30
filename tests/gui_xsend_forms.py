@@ -62,6 +62,14 @@ SUBCTRL = {"get_in": (60, 26), "get_btn": (190, 26), "post_in": (60, 66), "post_
            "btn_submit": (45, 146), "btn_button": (45, 186), "btn_reset": (45, 226), "btn_prevent": (45, 266),
            "in_prevent": (45, 306), "in_button": (45, 346), "btn_dom": (45, 386)}
 
+# scenario "ta": a textarea in a GET form and one in a POST form, and a DOM button that reads textarea.value
+def ta_page(method):
+    return (f"<form method={method} action=/{method}>" + box(20, 20, "<textarea id=ta name=t style='width:200px;height:80px'></textarea>")
+            + box(20, 120, "<input type=submit value=Send>") + "</form>"
+            + box(120, 120, "<button type=button onclick=\"document.title='TaLen'+document.getElementById('ta').value.length\">Len</button>")
+            + "<form method=get action=/enter>" + box(20, 170, "<input name=q type=text style='width:120px'>") + "</form>")
+TA = {"ta": (100, 60), "send": (45, 126), "len": (140, 126), "enter_in": (60, 176)}
+
 class H(http.server.BaseHTTPRequestHandler):
     def _r(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -72,6 +80,8 @@ class H(http.server.BaseHTTPRequestHandler):
         q = dict(urllib.parse.parse_qsl(path.query))
         if parts[0] == "chk":
             html = chk_page(**{k: int(v) for k, v in q.items()})
+        elif parts[0] == "ta":
+            html = ta_page(parts[1][:-len(NONCE)] if parts[1].endswith(NONCE) else "get")
         elif parts[0] == "sub":
             html = SUB
         else:
@@ -139,7 +149,7 @@ class App:
     def type(self, s):
         root = disp.screen().root
         for ch in s:
-            kc = disp.keysym_to_keycode(XK.string_to_keysym({" ": "space"}.get(ch, ch)))
+            kc = disp.keysym_to_keycode(XK.string_to_keysym({" ": "space", "\n": "Return", "\b": "BackSpace"}.get(ch, ch)))
             for T in (XE.KeyPress, XE.KeyRelease):
                 ev = T(time=X.CurrentTime, root=root, window=self.win, same_screen=1, child=X.NONE,
                        root_x=0, root_y=0, event_x=0, event_y=0, state=0, detail=kc)
@@ -200,6 +210,31 @@ def sub_scenario(name, actions, want_requests, want_title=None):
     finally:
         a.close()
 
+def ta_scenario(method):
+    LOG.clear()
+    a = App(f"/ta/{method}{NONCE}", f"Guita{method}{NONCE}")
+    try:
+        a.click(TA["ta"])
+        a.type("abc\b\ncd")  # abc, Backspace, Enter, cd -> "ab" LF "cd"
+        a.shot("ta_" + method)
+        check(f"ta {method} Enter in textarea does not submit", [], [p for m, p, b in LOG if not p.startswith("/ta/")])
+        a.click(TA["len"])
+        check(f"ta {method} textarea.value length in JS", True, find_win("TaLen5") is not None)
+        a.click(TA["send"]); time.sleep(1.2)
+        want = [("GET", "/get?t=ab%0D%0Acd", "")] if method == "get" else [("POST", "/post", "t=ab%0D%0Acd")]
+        check(f"ta {method} request", want, [(m, p, b) for m, p, b in LOG if not p.startswith("/ta/")])
+    finally:
+        a.close()
+
+def enter_scenario():
+    LOG.clear()
+    a = App(f"/ta/enter{NONCE}", f"Guitaenter{NONCE}")
+    try:
+        a.click(TA["enter_in"]); a.type("hi\n"); time.sleep(1.2)
+        check("input Enter still submits", [("GET", "/enter?q=hi", "")], [(m, p, b) for m, p, b in LOG if not p.startswith("/ta/")])
+    finally:
+        a.close()
+
 def main():
     S = SUBCTRL
     chk_scenario()
@@ -213,6 +248,9 @@ def main():
     sub_scenario("inprevent", [S["in_prevent"]], [])
     sub_scenario("inbutton", [S["in_button"]], [])
     sub_scenario("bdom", [S["btn_dom"]], [], want_title="GuiDomClicked")
+    ta_scenario("get")
+    ta_scenario("post")
+    enter_scenario()
     bad = [r for r in RESULTS if not r[3]]
     print(f"{len(RESULTS) - len(bad)}/{len(RESULTS)} checks passed; screenshots in {OUT}")
     srv.shutdown()
