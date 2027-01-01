@@ -168,6 +168,7 @@ hdr_status:         db "\nStatus: ", 0
 hdr_nl2:            db "\n\n", 0
 hdr_proto_h2:       db "\nProtocol: HTTP/2\nTLS 1.3: ", 0
 hdr_proto_h1:       db "\nProtocol: HTTP/1.1\nTLS 1.3: ", 0
+hdr_proto_h3:       db "\nProtocol: HTTP/3\nTLS 1.3: ", 0
 hdr_tls_verified:   db "yes (X.509 verified)\n\n", 0
 hdr_tls_unver:      db "yes (unverified)\n\n", 0
 hdr_tls_no:         db "no\n\n", 0
@@ -1290,11 +1291,14 @@ mcp_dispatch_line:
     call mcp_buf_u64
     mov r15, rax
 
-    ; "\nProtocol: HTTP/2|HTTP/1.1\nTLS 1.3: "
-    lea rcx, [rel hdr_proto_h1]
-    cmp dword [r12 + BS_USED_H2], 0
-    je .proto_ok
+    ; "\nProtocol: HTTP/3|HTTP/2|HTTP/1.1\nTLS 1.3: "
+    lea rcx, [rel hdr_proto_h3]
+    cmp dword [r12 + BS_USED_H3], 0
+    jne .proto_ok
     lea rcx, [rel hdr_proto_h2]
+    cmp dword [r12 + BS_USED_H2], 0
+    jne .proto_ok
+    lea rcx, [rel hdr_proto_h1]
 .proto_ok:
     mov rdi, [rsp + DL_TX_BUF]
     mov rsi, r15
