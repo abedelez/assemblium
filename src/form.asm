@@ -1,0 +1,711 @@
+; src/form.asm - HTML form submission: builds the form data set from the DOM
+; (WHATWG HTML "constructing the entry list") and sends it as a GET query or a
+; POST body.
+;
+; Convention inside this file: r15 = ctx (struct on the frame of
+; browser_submit_form), r12 = doc, rbx = browser state. Helpers keep them.
+
+%include "syscall.inc"
+%include "abi.inc"
+
+extern mem_alloc_pages, mem_free_pages, mem_copy, str_eq_ci, url_encode, url_resolve
+extern dom_get_attr, dom_get_text_content
+extern browser_navigate, browser_navigate_ex
+
+global browser_submit_form
+
+; ctx fields
+%define C_BUF       0           ; qword: output buffer
+%define C_LEN       8           ; qword: bytes used
+%define C_CAP       16          ; qword: capacity
+%define C_SCR1      24          ; qword: scratch (textarea/option text)
+%define C_SCR2      32          ; qword: scratch (CRLF-normalised value)
+%define C_NAME      40          ; qword: current control name ptr
+%define C_NAMEL     48          ; qword
+%define C_NODE      56          ; dword: walk cursor
+%define C_TRIG      60          ; dword: trigger (submitter) node
+%define C_FORM      64          ; dword
+%define C_OPT       68          ; dword: option cursor
+%define C_SELIDX    72          ; dword
+%define C_FIRSTIDX  76          ; dword
+%define C_MULT      80          ; dword
+%define C_T0        88          ; qword: type attr ptr
+%define C_T1        96          ; qword: type attr len
+%define C_TMP       104         ; 16 bytes: attr out
+%define CTX_SIZE    256
+%define FM_URLBUF   CTX_SIZE
+%define FM_FRAME    (CTX_SIZE + URL_MAX_LEN + 32)
+
+%define FM_VALCAP   65536       ; one text value is cut at 64 KiB
+%define FM_URL_CAP  (1024 * 1024)
+%define FM_SCRATCH  (FM_VALCAP * 3)
+
+section .rodata
+s_type:         db "type"
+s_name:         db "name"
+s_value:        db "value"
+s_disabled:     db "disabled"
+s_multiple:     db "multiple"
+s_selected:     db "selected"
+s_action:       db "action"
+s_method:       db "method"
+s_post:         db "post"
+s_option:       db "option"
+s_submit:       db "submit"
+s_image:        db "image"
+s_button:       db "button"
+s_reset:        db "reset"
+s_empty:        db 0
+
+section .text
+
+; ----------------------------------------------------------------------------
+; fm_attr(rdi=doc, esi=node, rdx=name, ecx=name_len) -> eax=found, rdx=ptr, rcx=len
+; ----------------------------------------------------------------------------
+fm_attr:
+    sub rsp, 24
+    mov qword [rsp], 0
+    mov qword [rsp + 8], 0
+    mov r8, rsp
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    add rsp, 24
+    ret
+
+; fm_attr_or_empty: like fm_attr, but a missing attribute gives ptr=s_empty, len=0.
+fm_attr_or_empty:
+    push rbx
+    call fm_attr
+    test eax, eax
+    jnz .ret
+    lea rdx, [rel s_empty]
+    xor ecx, ecx
+.ret:
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_next(rdi=doc, esi=cur, edx=root) -> eax = next node in document order
+; inside root's subtree, or -1.
+; ----------------------------------------------------------------------------
+fm_next:
+    mov rax, [rdi + DOC_NODES_PTR]
+    movsxd rcx, esi
+    shl rcx, 7
+    mov r8d, [rax + rcx + NODE_FIRST_CHILD]
+    test r8d, r8d
+    jns .ret
+.up:
+    cmp esi, edx
+    je .end
+    movsxd rcx, esi
+    shl rcx, 7
+    mov r8d, [rax + rcx + NODE_NEXT_SIBLING]
+    test r8d, r8d
+    jns .ret
+    mov esi, [rax + rcx + NODE_PARENT]
+    test esi, esi
+    jns .up
+.end:
+    mov r8d, -1
+.ret:
+    mov eax, r8d
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_begin() -> eax=1 when the current node has a non-empty name and is not
+; disabled; stores the name in ctx.
+; ----------------------------------------------------------------------------
+fm_begin:
+    push rbx
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_disabled]
+    mov ecx, 8
+    call fm_attr
+    test eax, eax
+    jnz .no
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .no
+    test rcx, rcx
+    jz .no
+    mov [r15 + C_NAME], rdx
+    mov [r15 + C_NAMEL], rcx
+    mov eax, 1
+    pop rbx
+    ret
+.no:
+    xor eax, eax
+    pop rbx
+    ret
+
+; fm_put_ch(al): append one byte, silently dropped when the buffer is full.
+fm_put_ch:
+    mov rcx, [r15 + C_LEN]
+    cmp rcx, [r15 + C_CAP]
+    jae .ret
+    mov rdx, [r15 + C_BUF]
+    mov [rdx + rcx], al
+    inc qword [r15 + C_LEN]
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_emit(rsi=value ptr, rdx=value len): add (current name, value) to the body.
+; Newlines in the value are normalised to CRLF as the spec requires.
+; ----------------------------------------------------------------------------
+fm_emit:
+    push rbx
+    push r12
+    push r13
+    mov r12, rsi
+    mov r13, rdx
+    cmp r13, FM_VALCAP
+    jbe .len_ok
+    mov r13d, FM_VALCAP
+.len_ok:
+    mov rdi, [r15 + C_SCR2]
+    xor ecx, ecx
+    xor edx, edx
+.n_loop:
+    cmp rcx, r13
+    jae .n_done
+    movzx eax, byte [r12 + rcx]
+    inc rcx
+    cmp al, 13
+    jne .n_lf
+    mov byte [rdi + rdx], 13
+    mov byte [rdi + rdx + 1], 10
+    add rdx, 2
+    cmp rcx, r13
+    jae .n_done
+    cmp byte [r12 + rcx], 10
+    jne .n_loop
+    inc rcx
+    jmp .n_loop
+.n_lf:
+    cmp al, 10
+    jne .n_plain
+    mov byte [rdi + rdx], 13
+    mov byte [rdi + rdx + 1], 10
+    add rdx, 2
+    jmp .n_loop
+.n_plain:
+    mov [rdi + rdx], al
+    inc rdx
+    jmp .n_loop
+.n_done:
+    mov r12, rdi                ; value ptr (scratch 2)
+    mov r13, rdx                ; value len
+
+    cmp qword [r15 + C_LEN], 0
+    je .enc_name
+    mov al, '&'
+    call fm_put_ch
+.enc_name:
+    mov rcx, [r15 + C_CAP]
+    sub rcx, [r15 + C_LEN]
+    cmp rcx, 16
+    jb .done
+    mov rdi, [r15 + C_NAME]
+    mov rsi, [r15 + C_NAMEL]
+    mov rdx, [r15 + C_BUF]
+    add rdx, [r15 + C_LEN]
+    call url_encode
+    add [r15 + C_LEN], rax
+    mov al, '='
+    call fm_put_ch
+    mov rcx, [r15 + C_CAP]
+    sub rcx, [r15 + C_LEN]
+    cmp rcx, 16
+    jb .done
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, [r15 + C_BUF]
+    add rdx, [r15 + C_LEN]
+    call url_encode
+    add [r15 + C_LEN], rax
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_opt_val(esi=option node) -> rsi=ptr, rdx=len
+; The value attribute, else the text with leading/trailing white space removed
+; and inner runs collapsed to one space (built in scratch 1).
+; ----------------------------------------------------------------------------
+fm_opt_val:
+    push rbx
+    push r12
+    push r13
+    mov r13d, esi
+    mov rdi, r12
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    call fm_attr
+    test eax, eax
+    jz .from_text
+    mov rsi, rdx
+    mov rdx, rcx
+    jmp .ret
+.from_text:
+    mov rdi, r12
+    mov esi, r13d
+    mov rdx, [r15 + C_SCR1]
+    mov ecx, FM_VALCAP
+    call dom_get_text_content
+    mov rsi, [r15 + C_SCR1]
+    xor ecx, ecx                ; read idx
+    xor edx, edx                ; write idx
+    xor r8d, r8d                ; pending space
+.c_loop:
+    cmp rcx, rax
+    jae .c_done
+    movzx r9d, byte [rsi + rcx]
+    inc rcx
+    cmp r9b, ' '
+    je .c_ws
+    cmp r9b, 9
+    jb .c_ch
+    cmp r9b, 13
+    ja .c_ch
+.c_ws:
+    mov r8d, 1
+    jmp .c_loop
+.c_ch:
+    test r8d, r8d
+    jz .c_put
+    test edx, edx
+    jz .c_nosp
+    mov byte [rsi + rdx], ' '
+    inc rdx
+.c_nosp:
+    xor r8d, r8d
+.c_put:
+    mov [rsi + rdx], r9b
+    inc rdx
+    jmp .c_loop
+.c_done:
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; fm_select(): emit the selected option(s) of the current <select>.
+; Options are the <option> elements below it (also inside <optgroup>).
+; shortcut: a single-select with size>1 and nothing selected still sends its
+; first option (browsers send nothing); rare, fix if a page needs it.
+; ----------------------------------------------------------------------------
+fm_select:
+    push rbx
+    push r13
+    push r14
+    mov dword [r15 + C_SELIDX], -1
+    mov dword [r15 + C_FIRSTIDX], -1
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_multiple]
+    mov ecx, 8
+    call fm_attr
+    mov [r15 + C_MULT], eax
+    mov eax, [r15 + C_NODE]
+    mov [r15 + C_OPT], eax
+.o_loop:
+    mov rdi, r12
+    mov esi, [r15 + C_OPT]
+    mov edx, [r15 + C_NODE]
+    call fm_next
+    test eax, eax
+    js .o_done
+    mov [r15 + C_OPT], eax
+    movsxd rcx, eax
+    shl rcx, 7
+    add rcx, [r12 + DOC_NODES_PTR]
+    cmp dword [rcx + NODE_TYPE], NODE_ELEMENT
+    jne .o_loop
+    cmp dword [rcx + NODE_TAG_ID], TAG_UNKNOWN
+    jne .o_loop
+    mov rdi, [rcx + NODE_TEXT_PTR]
+    mov esi, [rcx + NODE_TEXT_LEN]
+    lea rdx, [rel s_option]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jz .o_loop
+    mov rdi, r12
+    mov esi, [r15 + C_OPT]
+    lea rdx, [rel s_disabled]
+    mov ecx, 8
+    call fm_attr
+    test eax, eax
+    jnz .o_loop
+    mov eax, [r15 + C_OPT]
+    cmp dword [r15 + C_FIRSTIDX], 0
+    jge .o_has_first
+    mov [r15 + C_FIRSTIDX], eax
+.o_has_first:
+    mov rdi, r12
+    mov esi, eax
+    lea rdx, [rel s_selected]
+    mov ecx, 8
+    call fm_attr
+    test eax, eax
+    jz .o_loop
+    cmp dword [r15 + C_MULT], 0
+    jne .o_emit
+    mov eax, [r15 + C_OPT]
+    mov [r15 + C_SELIDX], eax   ; the last selected option wins
+    jmp .o_loop
+.o_emit:
+    mov esi, [r15 + C_OPT]
+    call fm_opt_val
+    call fm_emit
+    jmp .o_loop
+.o_done:
+    cmp dword [r15 + C_MULT], 0
+    jne .ret
+    mov esi, [r15 + C_SELIDX]
+    test esi, esi
+    jns .o_one
+    mov esi, [r15 + C_FIRSTIDX]
+    test esi, esi
+    js .ret
+.o_one:
+    call fm_opt_val
+    call fm_emit
+.ret:
+    pop r14
+    pop r13
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; browser_submit_form(rdi=state_ptr, rsi=trigger_node_idx) -> rax
+; The trigger is the clicked button (the submitter) or the control that
+; received Enter. Not covered: form="id" association, fieldset disabled,
+; <input type=image> coordinates, enctype=text/plain (sent as urlencoded).
+; ----------------------------------------------------------------------------
+browser_submit_form:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, FM_FRAME
+    mov r15, rsp
+    mov rbx, rdi
+    lea r12, [rbx + BS_DOC]
+    mov [r15 + C_TRIG], esi
+    mov r13d, esi
+
+.find_form:
+    test r13d, r13d
+    js .no_form
+    movsxd rax, r13d
+    shl rax, 7
+    add rax, [r12 + DOC_NODES_PTR]
+    cmp dword [rax + NODE_TAG_ID], TAG_FORM
+    je .found_form
+    mov r13d, [rax + NODE_PARENT]
+    jmp .find_form
+
+.found_form:
+    mov [r15 + C_FORM], r13d
+    mov qword [r15 + C_LEN], 0
+    mov qword [r15 + C_CAP], FM_URL_CAP
+    mov rdi, FM_URL_CAP + FM_SCRATCH
+    call mem_alloc_pages
+    test rax, rax
+    jz .no_form
+    mov [r15 + C_BUF], rax
+    add rax, FM_URL_CAP
+    mov [r15 + C_SCR1], rax
+    add rax, FM_VALCAP
+    mov [r15 + C_SCR2], rax
+    mov [r15 + C_NODE], r13d
+
+.walk:
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    mov edx, r13d
+    call fm_next
+    test eax, eax
+    js .walk_done
+    mov [r15 + C_NODE], eax
+    movsxd r14, eax
+    shl r14, 7
+    add r14, [r12 + DOC_NODES_PTR]
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .walk
+    mov eax, [r14 + NODE_TAG_ID]
+    cmp eax, TAG_INPUT
+    je .c_input
+    cmp eax, TAG_BUTTON
+    je .c_button
+    cmp eax, TAG_TEXTAREA
+    je .c_textarea
+    cmp eax, TAG_SELECT
+    je .c_select
+    jmp .walk
+
+.c_select:
+    call fm_begin
+    test eax, eax
+    jz .walk
+    call fm_select
+    jmp .walk
+
+.c_textarea:
+    call fm_begin
+    test eax, eax
+    jz .walk
+    mov rsi, [r14 + NODE_INPUT_BUF]
+    test rsi, rsi
+    jz .ta_text
+    mov edx, [r14 + NODE_INPUT_LEN]
+    call fm_emit
+    jmp .walk
+.ta_text:
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    mov rdx, [r15 + C_SCR1]
+    mov ecx, FM_VALCAP
+    call dom_get_text_content
+    mov rsi, [r15 + C_SCR1]
+    mov rdx, rax
+    ; the HTML parser drops one newline right after <textarea>
+    test rdx, rdx
+    jz .ta_emit
+    cmp byte [rsi], 13
+    je .ta_cr
+    cmp byte [rsi], 10
+    jne .ta_emit
+    inc rsi
+    dec rdx
+    jmp .ta_emit
+.ta_cr:
+    inc rsi
+    dec rdx
+    jz .ta_emit
+    cmp byte [rsi], 10
+    jne .ta_emit
+    inc rsi
+    dec rdx
+.ta_emit:
+    call fm_emit
+    jmp .walk
+
+.c_button:
+    mov eax, [r15 + C_NODE]
+    cmp eax, [r15 + C_TRIG]
+    jne .walk
+    call fm_begin
+    test eax, eax
+    jz .walk
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .btn_emit
+    call fm_is_btn_nosubmit
+    test eax, eax
+    jnz .walk
+.btn_emit:
+    call fm_emit_value_attr
+    jmp .walk
+
+.c_input:
+    call fm_begin
+    test eax, eax
+    jz .walk
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    call fm_attr
+    test eax, eax
+    jz .i_text
+    mov [r15 + C_T0], rdx
+    mov [r15 + C_T1], rcx
+    lea rdx, [rel s_submit]
+    mov ecx, 6
+    call fm_type_is
+    test eax, eax
+    jnz .i_submit
+    lea rdx, [rel s_image]
+    mov ecx, 5
+    call fm_type_is
+    test eax, eax
+    jnz .i_submit
+    lea rdx, [rel s_button]
+    mov ecx, 6
+    call fm_type_is
+    test eax, eax
+    jnz .walk
+    lea rdx, [rel s_reset]
+    mov ecx, 5
+    call fm_type_is
+    test eax, eax
+    jnz .walk
+.i_text:
+    mov rsi, [r14 + NODE_INPUT_BUF]
+    test rsi, rsi
+    jz .i_attr
+    mov edx, [r14 + NODE_INPUT_LEN]
+    call fm_emit
+    jmp .walk
+.i_attr:
+    call fm_emit_value_attr
+    jmp .walk
+.i_submit:
+    mov eax, [r15 + C_NODE]
+    cmp eax, [r15 + C_TRIG]
+    jne .walk
+    call fm_emit_value_attr
+    jmp .walk
+
+.walk_done:
+    ; --- action URL ---
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_action]
+    mov ecx, 6
+    call fm_attr_or_empty
+    mov rsi, rdx
+    mov rdx, rcx
+    lea rdi, [rbx + BS_CUR_URL]
+    lea rcx, [r15 + FM_URLBUF]
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .fail
+    mov r14, rax                ; url len
+
+    ; --- method ---
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel s_method]
+    mov ecx, 6
+    call fm_attr
+    test eax, eax
+    jz .do_get
+    mov rdi, rdx
+    mov rsi, rcx
+    lea rdx, [rel s_post]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jz .do_get
+
+    sub rsp, 16
+    mov qword [rsp], 1
+    mov rdi, rbx
+    lea rsi, [r15 + FM_URLBUF]
+    mov rdx, r14
+    mov ecx, HTTP_POST
+    mov r8, [r15 + C_BUF]
+    mov r9, [r15 + C_LEN]
+    call browser_navigate_ex
+    add rsp, 16
+    mov r14, rax
+    jmp .free
+
+.do_get:
+    mov rcx, [r15 + C_LEN]
+    test rcx, rcx
+    jz .nav_get
+    cmp r14, URL_MAX_LEN - 2
+    ja .nav_get                 ; no room for a query
+    lea rdx, [r15 + FM_URLBUF]
+    mov byte [rdx + r14], '?'
+    inc r14
+    mov rax, URL_MAX_LEN - 1
+    sub rax, r14
+    cmp rcx, rax
+    cmova rcx, rax
+    lea rdi, [rdx + r14]
+    mov rsi, [r15 + C_BUF]
+    mov rdx, rcx
+    add r14, rcx
+    call mem_copy
+    mov byte [r15 + FM_URLBUF + r14], 0
+.nav_get:
+    mov rdi, rbx
+    lea rsi, [r15 + FM_URLBUF]
+    mov rdx, r14
+    call browser_navigate
+    mov r14, rax
+    jmp .free
+
+.fail:
+    mov r14, -1
+.free:
+    mov rdi, [r15 + C_BUF]
+    mov rsi, FM_URL_CAP + FM_SCRATCH
+    call mem_free_pages
+    mov rax, r14
+    jmp .done
+
+.no_form:
+    xor eax, eax
+.done:
+    add rsp, FM_FRAME
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; fm_type_is(rdx=name, ecx=len) -> eax: does the saved type attr equal name?
+fm_type_is:
+    push rbx
+    mov rdi, [r15 + C_T0]
+    mov rsi, [r15 + C_T1]
+    call str_eq_ci
+    pop rbx
+    ret
+
+; fm_is_btn_nosubmit(rdx=type ptr, rcx=type len) -> eax=1 for type=button|reset
+fm_is_btn_nosubmit:
+    push rbx
+    mov [r15 + C_T0], rdx
+    mov [r15 + C_T1], rcx
+    lea rdx, [rel s_button]
+    mov ecx, 6
+    call fm_type_is
+    test eax, eax
+    jnz .ret
+    lea rdx, [rel s_reset]
+    mov ecx, 5
+    call fm_type_is
+.ret:
+    pop rbx
+    ret
+
+; fm_emit_value_attr(): emit (name, value attribute or "") for node ctx.C_NODE.
+fm_emit_value_attr:
+    push rbx
+    mov rdi, r12
+    mov esi, [r15 + C_NODE]
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    call fm_attr_or_empty
+    mov rsi, rdx
+    mov rdx, rcx
+    call fm_emit
+    pop rbx
+    ret
