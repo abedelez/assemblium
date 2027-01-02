@@ -836,6 +836,172 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def test_persian_shaping():
+    """Persian letters join, ZWNJ breaks joining and is not drawn, digits stay left-to-right.
+
+    Each case renders plain text and the same text written with explicit
+    Arabic Presentation Forms. Both screenshots must be byte-identical.
+    """
+    cases = [
+        # (name, plain text, explicit presentation forms in logical order)
+        ("KEHEH+TEH+ALEF+BEH", "\u06A9\u062A\u0627\u0628", "\uFB90\uFE98\uFE8E\uFE8F"),
+        ("MEEM+FARSI YEH", "\u0645\u06CC", "\uFEE3\uFBFD"),
+        ("PEH+DAL+REH", "\u067E\u062F\u0631", "\uFB58\uFEAA\uFEAD"),
+        ("TCHEH+ALEF+FARSI YEH", "\u0686\u0627\u06CC", "\uFB7C\uFE8E\uFBFC"),
+        ("GAF+LAM", "\u06AF\u0644", "\uFB94\uFEDE"),
+        ("JEH+ALEF+LAM+HEH", "\u0698\u0627\u0644\u0647", "\uFB8A\uFE8D\uFEDF\uFEEA"),
+        ("ZWNJ between two BEH", "\u0628\u200C\u0628", "\uFE8F\uFE8F"),
+        ("ZWNJ after FARSI YEH", "\u0645\u06CC\u200C\u062E", "\uFEE3\uFBFD\uFEA5"),
+        ("ZWNJ in two-part word", "\u062F\u0627\u0646\u0634\u200C\u0622\u0645\u0648\u0632",
+         "\uFEA9\uFE8D\uFEE7\uFEB6\uFE81\uFEE3\uFEEE\uFEAF"),
+    ]
+
+    def shot(td, name, text):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body dir="rtl" '
+                    'style="margin:10px;background:#fff;font-size:40px"><p>%s</p></body>' % text)
+        r = run_cmd([BIN, "--headless", "--width", "400", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, plain, forms) in enumerate(cases):
+            a = shot(td, f"plain{i}", plain)
+            b = shot(td, f"forms{i}", forms)
+            assert a == b, f"Persian shaping differs from presentation forms: {name}"
+        # Persian digits keep their order inside a right-to-left run.
+        digits = shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3")
+        reversed_digits = shot(td, "digits_rev", "\u0635 \u06F3\u06F2\u06F1")
+        assert digits != reversed_digits, "Persian digit order is not visible in the output"
+        assert shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3") == digits
+    print(f"[PASS] Persian shaping: {len(cases)} word cases (letter joining, ZWNJ) match presentation forms; digits keep order")
+
+
+def test_rtl_direction():
+    """dir / direction set the base direction; text-align is separate; mixed runs follow the base.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    A = "\u0633\u0644\u0627\u0645"          # Arabic word, logical order
+    B = "\u062F\u0646\u06CC\u0627"          # Persian word, logical order
+
+    def shot(td, name, body, style=""):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;background:#fff;'
+                    'font-size:30px;%s">%s</body>' % (style, body))
+        r = run_cmd([BIN, "--headless", "--width", "560", "--height", "130", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    mixed_rtl = f"{A} hello {B}"           # logical text of an RTL paragraph
+    mixed_visual = f"{B} hello {A}"        # the same line read from the left, in an LTR paragraph
+    cases = [
+        # Direction decides the order of mixed runs; text-align:left keeps the box position equal.
+        ("mixed order", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>', f"<p>{mixed_visual}</p>"),
+        # Direction alone moves the line to the right edge (text-align:start).
+        ("rtl starts at right", '<p dir="rtl">hello</p>', '<p style="text-align:right">hello</p>'),
+        # text-align is independent of direction.
+        ("rtl + left", '<p dir="rtl" style="text-align:left">hello</p>', "<p>hello</p>"),
+        ("ltr + right", '<p dir="ltr" style="text-align:right">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + end", '<p dir="rtl" style="text-align:end">hello</p>', "<p>hello</p>"),
+        ("ltr + end", '<p style="text-align:end">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + start", '<p dir="rtl" style="text-align:start">hello</p>', '<p style="text-align:right">hello</p>'),
+        # The direction is inherited, and CSS and the attribute agree.
+        ("inherited", '<div dir="rtl"><p>hello</p></div>', '<p dir="rtl">hello</p>'),
+        ("css direction", '<p style="direction:rtl">hello</p>', '<p dir="rtl">hello</p>'),
+        ("ltr inside rtl", '<div dir="rtl"><p dir="ltr">hello</p></div>', "<p>hello</p>"),
+        # A grid (the column count shares bytes with other node data) must stay left-to-right.
+        ("grid stays ltr", '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p>hello abc</p></div><div>x</div></div>',
+         '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p style="text-align:left">hello abc</p></div><div>x</div></div>'),
+        # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
+        ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
+        ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
+        # A neutral between Latin text and RTL text takes the base direction.
+        ("colon after Latin", f'<p dir="rtl" style="text-align:left">abc: {A}</p>', f"<p>{A} :abc</p>"),
+        # A closing bracket right after an RTL run joins it when its opener is inside the run (UAX #9 N0).
+        ("bracket pair at run end", f"<p>{A} ({B})</p>", f'<p dir="rtl" style="text-align:left">{A} ({B})</p>'),
+        ("square bracket pair at run end", f"<p>{A} [{B}]</p>", f'<p dir="rtl" style="text-align:left">{A} [{B}]</p>'),
+        # Inline boxes: an RTL box and an LTR box swap places; Latin boxes keep their reading order.
+        ("inline order mixed", f'<p dir="rtl" style="text-align:left"><b>{A}</b> two</p>',
+         f'<p><span>two</span> <b>{A}</b></p>'),
+        ("inline order latin", '<p dir="rtl" style="text-align:left"><b>one</b> two</p>',
+         '<p><b>one</b> two</p>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html)
+            b = shot(td, f"b{i}", b_html)
+            assert a == b, f"RTL direction/alignment mismatch: {name}"
+        # The cases must differ from each other, so the test is not vacuous.
+        assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
+        assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
+            "base direction does not change the order of mixed text"
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid, start/end/left/right, inheritance, inline order)")
+
+
+def test_bidi_auto_and_lang():
+    """dir=auto and unicode-bidi:plaintext take the direction from the first strong letter; :lang() matches.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    A = "\u0633\u0644\u0627\u0645"          # Arabic-script word
+
+    def shot(td, name, body, css=""):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><style>body{margin:10px;background:#fff;font-size:30px}'
+                    'p{margin:4px 0}%s</style><body>%s</body>' % (css, body))
+        r = run_cmd([BIN, "--headless", "--width", "560", "--height", "130", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    pt = ".pt{unicode-bidi:plaintext;text-align:start}"
+    lang = ":lang(fa){background:#cfc}"
+    blue = ' style="background:#cfc"'
+    cases = [
+        ("dir=auto rtl", "", f'<p dir="auto">{A} abc</p>', f'<p dir="rtl">{A} abc</p>'),
+        ("dir=auto ltr", "", f'<p dir="auto">abc {A}</p>', "<p>abc " + A + "</p>"),
+        ("dir=auto digits first", "", f'<p dir="auto">12 {A} abc</p>', f'<p dir="rtl">12 {A} abc</p>'),
+        ("dir=auto no letters", "", '<p dir="auto">123</p>', "<p>123</p>"),
+        ("dir=auto inherited by text of child", "", f'<p dir="auto"><b>{A}</b> abc</p>', f'<p dir="rtl"><b>{A}</b> abc</p>'),
+        ("plaintext rtl", pt, f'<p class="pt">{A} abc</p>', f'<p dir="rtl">{A} abc</p>'),
+        ("plaintext ltr", pt, f'<p class="pt">abc {A}</p>', f"<p>abc {A}</p>"),
+        # The blog title markup: a block link inside a heading, both plaintext.
+        ("plaintext block link in heading", pt + ".pt a{display:block}", f'<h3 class="pt"><a class="pt" href="#">{A} abc</a></h3>',
+         f'<h3><a dir="rtl" style="display:block" href="#">{A} abc</a></h3>'),
+        ("plaintext block link, Latin first", pt + ".pt a{display:block}", f'<h3 class="pt"><a class="pt" href="#">abc {A}</a></h3>',
+         '<h3><a style="display:block" href="#">abc ' + A + '</a></h3>'),
+        ("plaintext, text-align:left stays left", ".pt{unicode-bidi:plaintext;text-align:left}",
+         f'<p class="pt">{A}</p>', f'<p dir="rtl" style="text-align:left">{A}</p>'),
+        ("lang match", lang, '<p lang="fa">abc</p>', f"<p{blue}>abc</p>"),
+        ("lang prefix", lang, '<p lang="fa-IR">abc</p>', f"<p{blue}>abc</p>"),
+        ("lang inherited", lang, '<div lang="fa"><p>abc</p></div>', f"<div{blue}><p>abc</p></div>"),
+        ("lang closest wins", lang, '<div lang="fa"><p lang="en">abc</p></div>', f"<div{blue}><p>abc</p></div>"),
+        ("lang other", lang, '<p lang="en">abc</p>', "<p>abc</p>"),
+        ("lang no attribute", lang, "<p>abc</p>", "<p>abc</p>"),
+        ("lang longer code is no match", lang, '<p lang="fas">abc</p>', "<p>abc</p>"),
+        ("lang quoted code, any case", ':lang("FA"){background:#cfc}', '<p lang="fa">abc</p>', f"<p{blue}>abc</p>"),
+        ("attribute selector dir=rtl", "[dir=rtl]{background:#cfc}", '<p dir="rtl">abc</p>', f'<p dir="rtl"{blue}>abc</p>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, css, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html, css)
+            b = shot(td, f"b{i}", b_html, css)
+            assert a == b, f"bidi/lang mismatch: {name}"
+        # The cases must differ from each other, so the test is not vacuous.
+        assert shot(td, "x1", f'<p dir="auto">{A}</p>') != shot(td, "x2", f"<p>{A}</p>"), "dir=auto has no effect"
+        assert shot(td, "x3", '<p lang="fa">abc</p>', lang) != shot(td, "x4", "<p>abc</p>", lang), ":lang() has no effect"
+    print(f"[PASS] dir=auto / plaintext / :lang(): {len(cases)} cases match their explicit twins")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.11.0 Test Suite ===")
     test_authenticity()
@@ -845,6 +1011,9 @@ if __name__ == "__main__":
     test_wayland_wire()
     test_local_http_js_fetch_json_dom_media()
     test_ttf_svg_gif_grid_find()
+    test_persian_shaping()
+    test_rtl_direction()
+    test_bidi_auto_and_lang()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

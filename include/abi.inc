@@ -236,6 +236,9 @@
 %define ALIGN_LEFT              0
 %define ALIGN_CENTER            1
 %define ALIGN_RIGHT             2
+%define ALIGN_START             3       ; text-align:start (left in LTR, right in RTL); default
+%define ALIGN_END               4       ; text-align:end
+%define ALIGN_RTL               0x80    ; bit 7 of NODE_STYLE_ALIGN: CSS direction is rtl (inherited with the byte)
 
 ; Style flags
 %define SFLAG_HAS_FG            0x01
