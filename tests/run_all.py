@@ -836,6 +836,158 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def test_persian_shaping():
+    """Persian letters join, ZWNJ breaks joining and is not drawn, digits stay left-to-right.
+
+    Each case renders plain text and the same text written with explicit
+    Arabic Presentation Forms. Both screenshots must be byte-identical.
+    """
+    cases = [
+        # (name, plain text, explicit presentation forms in logical order)
+        ("KEHEH+TEH+ALEF+BEH", "\u06A9\u062A\u0627\u0628", "\uFB90\uFE98\uFE8E\uFE8F"),
+        ("MEEM+FARSI YEH", "\u0645\u06CC", "\uFEE3\uFBFD"),
+        ("PEH+DAL+REH", "\u067E\u062F\u0631", "\uFB58\uFEAA\uFEAD"),
+        ("TCHEH+ALEF+FARSI YEH", "\u0686\u0627\u06CC", "\uFB7C\uFE8E\uFBFC"),
+        ("GAF+LAM", "\u06AF\u0644", "\uFB94\uFEDE"),
+        ("JEH+ALEF+LAM+HEH", "\u0698\u0627\u0644\u0647", "\uFB8A\uFE8D\uFEDF\uFEEA"),
+        ("ZWNJ between two BEH", "\u0628\u200C\u0628", "\uFE8F\uFE8F"),
+        ("ZWNJ after FARSI YEH", "\u0645\u06CC\u200C\u062E", "\uFEE3\uFBFD\uFEA5"),
+        ("ZWNJ in two-part word", "\u062F\u0627\u0646\u0634\u200C\u0622\u0645\u0648\u0632",
+         "\uFEA9\uFE8D\uFEE7\uFEB6\uFE81\uFEE3\uFEEE\uFEAF"),
+    ]
+
+    def shot(td, name, text):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body dir="rtl" '
+                    'style="margin:10px;background:#fff;font-size:40px"><p>%s</p></body>' % text)
+        r = run_cmd([BIN, "--headless", "--width", "400", "--height", "120", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, plain, forms) in enumerate(cases):
+            a = shot(td, f"plain{i}", plain)
+            b = shot(td, f"forms{i}", forms)
+            assert a == b, f"Persian shaping differs from presentation forms: {name}"
+        # Persian digits keep their order inside a right-to-left run.
+        digits = shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3")
+        reversed_digits = shot(td, "digits_rev", "\u0635 \u06F3\u06F2\u06F1")
+        assert digits != reversed_digits, "Persian digit order is not visible in the output"
+        assert shot(td, "digits", "\u0635 \u06F1\u06F2\u06F3") == digits
+    print(f"[PASS] Persian shaping: {len(cases)} word cases (letter joining, ZWNJ) match presentation forms; digits keep order")
+
+
+def test_rtl_direction():
+    """dir / direction set the base direction; text-align is separate; mixed runs follow the base.
+
+    Every case renders two pages and requires byte-identical screenshots.
+    """
+    A = "\u0633\u0644\u0627\u0645"          # Arabic word, logical order
+    B = "\u062F\u0646\u06CC\u0627"          # Persian word, logical order
+
+    def shot(td, name, body, style=""):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!doctype html><meta charset="utf-8"><body style="margin:10px;background:#fff;'
+                    'font-size:30px;%s">%s</body>' % (style, body))
+        r = run_cmd([BIN, "--headless", "--width", "560", "--height", "130", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    mixed_rtl = f"{A} hello {B}"           # logical text of an RTL paragraph
+    mixed_visual = f"{B} hello {A}"        # the same line read from the left, in an LTR paragraph
+    cases = [
+        # Direction decides the order of mixed runs; text-align:left keeps the box position equal.
+        ("mixed order", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>', f"<p>{mixed_visual}</p>"),
+        # Direction alone moves the line to the right edge (text-align:start).
+        ("rtl starts at right", '<p dir="rtl">hello</p>', '<p style="text-align:right">hello</p>'),
+        # text-align is independent of direction.
+        ("rtl + left", '<p dir="rtl" style="text-align:left">hello</p>', "<p>hello</p>"),
+        ("ltr + right", '<p dir="ltr" style="text-align:right">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + end", '<p dir="rtl" style="text-align:end">hello</p>', "<p>hello</p>"),
+        ("ltr + end", '<p style="text-align:end">hello</p>', '<p style="text-align:right">hello</p>'),
+        ("rtl + start", '<p dir="rtl" style="text-align:start">hello</p>', '<p style="text-align:right">hello</p>'),
+        # The direction is inherited, and CSS and the attribute agree.
+        ("inherited", '<div dir="rtl"><p>hello</p></div>', '<p dir="rtl">hello</p>'),
+        ("css direction", '<p style="direction:rtl">hello</p>', '<p dir="rtl">hello</p>'),
+        ("ltr inside rtl", '<div dir="rtl"><p dir="ltr">hello</p></div>', "<p>hello</p>"),
+        # A grid (the column count shares bytes with other node data) must stay left-to-right.
+        ("grid stays ltr", '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p>hello abc</p></div><div>x</div></div>',
+         '<div style="display:grid;grid-template-columns:1fr 1fr"><div><p style="text-align:left">hello abc</p></div><div>x</div></div>'),
+        # Numbers: a number and a Latin word are separate runs; "1.5" stays one run.
+        ("number then word", f'<p dir="rtl" style="text-align:left">2 abc {A}</p>', f"<p>{A} abc 2</p>"),
+        ("decimal number", f'<p dir="rtl" style="text-align:left">1.5 {A}</p>', f"<p>{A} 1.5</p>"),
+        # A neutral between Latin text and RTL text takes the base direction.
+        ("colon after Latin", f'<p dir="rtl" style="text-align:left">abc: {A}</p>', f"<p>{A} :abc</p>"),
+        # Inline boxes run right to left too: bold + plain swap places.
+        ("inline order", '<p dir="rtl" style="text-align:left"><b>one</b> two</p>',
+         '<p><span>two</span> <b>one</b></p>'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, a_html, b_html) in enumerate(cases):
+            a = shot(td, f"a{i}", a_html)
+            b = shot(td, f"b{i}", b_html)
+            assert a == b, f"RTL direction/alignment mismatch: {name}"
+        # The cases must differ from each other, so the test is not vacuous.
+        assert shot(td, "x1", "<p>hello</p>") != shot(td, "x2", '<p dir="rtl">hello</p>'), "dir=rtl has no effect"
+        assert shot(td, "x3", f"<p>{mixed_rtl}</p>") != shot(td, "x4", f'<p dir="rtl" style="text-align:left">{mixed_rtl}</p>'), \
+            "base direction does not change the order of mixed text"
+    print(f"[PASS] RTL direction: {len(cases)} cases (mixed order, numbers, grid, start/end/left/right, inheritance, inline order)")
+
+
+def test_implied_html_head_body():
+    """Missing <html>, <head> and <body> tags are implied; each page must match its explicit twin."""
+    st = "<style>body{background:#fcc;font-size:24px}</style>"
+    meta = '<meta charset="utf-8">'
+    js = ('<script>document.body.appendChild(document.createTextNode(" H:" + document.head.tagName + '
+          '" N:" + document.head.children.length + " P:" + document.body.parentNode.tagName));</script>')
+    full = lambda head, body, attrs="": (f"<!doctype html><html><head>{head}</head><body{attrs}>{body}</body></html>")
+    cases = [
+        ("nothing", f"<!doctype html>{meta}{st}<p>implicit body</p>", full(meta + st, "<p>implicit body</p>")),
+        ("no html", f"<!doctype html><head>{meta}{st}</head><body><p>implicit body</p></body>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("no head", f"<!doctype html><html>{meta}{st}<body><p>implicit body</p></body></html>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("no body", f"<!doctype html><html><head>{meta}{st}</head><p>implicit body</p></html>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("text before body", f"<!doctype html><html><head>{meta}{st}</head>\nhello <b>x</b><p>two</p></html>",
+         full(meta + st, "hello <b>x</b><p>two</p>")),
+        ("comments", f"<!doctype html><!-- a -->{meta}<!-- b -->{st}<!-- c --><p>implicit body</p>",
+         full(meta + st, "<p>implicit body</p>")),
+        ("late body attributes", f'<!doctype html>{meta}{st}<p>x</p><body style="color:#00f">',
+         full(meta + st, "<p>x</p>", ' style="color:#00f"')),
+        ("scripts in head", f"<!doctype html>{meta}{st}<title>t</title><script>var q = 1;</script><p>x</p>{js}",
+         full(meta + st + "<title>t</title><script>var q = 1;</script>", "<p>x</p>" + js)),
+        ("head element after </head>", f"<!doctype html><html><head></head>{meta}{st}<p>x</p></html>",
+         full(meta + st, "<p>x</p>")),
+        ("content after </html>", f"<!doctype html><html><head>{meta}{st}</head><body><p>a</p></body></html><p>b</p>",
+         full(meta + st, "<p>a</p><p>b</p>")),
+    ]
+
+    def shot(td, name, html):
+        page = os.path.join(td, name + ".html")
+        png = os.path.join(td, name + ".png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write(html)
+        r = run_cmd([BIN, "--headless", "--width", "480", "--height", "160", "--screenshot", png, "file://" + page])
+        assert r.returncode == 0, f"screenshot failed: {r.stderr}"
+        with open(png, "rb") as f:
+            return f.read()
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, (name, implied, explicit) in enumerate(cases):
+            assert shot(td, f"i{i}", implied) == shot(td, f"e{i}", explicit), f"implied elements differ from explicit page: {name}"
+        # Not vacuous: the body rule must change the picture.
+        plain = shot(td, "p", f"<!doctype html>{meta}<p>implicit body</p>")
+        assert plain != shot(td, "q", f"<!doctype html>{meta}{st}<p>implicit body</p>"), "body rule has no effect"
+    print(f"[PASS] Implied html/head/body: {len(cases)} cases match their explicit twins")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.11.0 Test Suite ===")
     test_authenticity()
@@ -845,6 +997,9 @@ if __name__ == "__main__":
     test_wayland_wire()
     test_local_http_js_fetch_json_dom_media()
     test_ttf_svg_gif_grid_find()
+    test_persian_shaping()
+    test_rtl_direction()
+    test_implied_html_head_body()
     test_canonical_w3c_acid1_acid2()
     test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()

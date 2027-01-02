@@ -258,6 +258,10 @@ cp_font_weight:     db "font-weight", 0
 cp_font_style:      db "font-style", 0
 cp_font_family:     db "font-family", 0
 cp_text_align:      db "text-align", 0
+cp_direction:       db "direction", 0
+cs_attr_dir:        db "dir", 0
+cv_rtl:             db "rtl", 0
+cv_ltr:             db "ltr", 0
 cp_text_dec:        db "text-decoration", 0
 cp_text_dec_line:   db "text-decoration-line", 0
 cp_text_transform:  db "text-transform", 0
@@ -7042,6 +7046,13 @@ css_parse_inline_prop:
     jnz .do_text_align
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_direction]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_direction
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_text_dec]
     mov ecx, 15
     call str_eq_ci
@@ -8585,7 +8596,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_r
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .done
 .ta_r:
     mov rdi, r14
@@ -8595,7 +8607,8 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jz .ta_l
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RIGHT
     jmp .done
 .ta_l:
     mov rdi, r14
@@ -8604,8 +8617,52 @@ css_parse_inline_prop:
     mov ecx, 4
     call str_eq_ci
     test eax, eax
+    jz .ta_s
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+    jmp .done
+.ta_s:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_start]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jz .ta_e
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_START
+    jmp .done
+.ta_e:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_end]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
     jz .done
-    mov byte [rbx + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_END
+    jmp .done
+
+.do_direction:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_ltr
+    or byte [rbx + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .done
+.dir_ltr:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .done
+    and byte [rbx + NODE_STYLE_ALIGN], 0x7F
     jmp .done
 
 .do_text_dec:
@@ -18918,7 +18975,8 @@ css_apply_ua_defaults:
     jmp .done
 
 .ua_table:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_LEFT
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_START
     jmp .chk_hidden_attr
 
 .ua_none:
@@ -19143,7 +19201,8 @@ css_apply_ua_defaults:
     jmp .chk_hidden_attr
 
 .ua_center:
-    mov byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r13 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
     jmp .chk_hidden_attr
 
 .ua_list:
@@ -19342,7 +19401,7 @@ css_style_subtree:
     mov byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
     mov byte [r14 + NODE_STYLE_WEIGHT], 0
     mov byte [r14 + NODE_STYLE_ITALIC], 0
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_LEFT
+    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_START
     mov byte [r14 + NODE_STYLE_SCALE], 1
     mov byte [r14 + NODE_STYLE_FLAGS], 0
     mov byte [r14 + NODE_STYLE_FLEX_DIR], 0
@@ -19471,6 +19530,38 @@ css_style_subtree:
     ; NODE_ELEMENT
     cmp qword [rsp + 16], 1
     je .force_hidden
+
+    ; The dir attribute sets the base direction before author CSS runs, so CSS direction wins
+    sub rsp, 16
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel cs_attr_dir]
+    mov ecx, 3
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .dir_attr_done
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_rtl]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_ltr
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    jmp .dir_attr_done
+.dir_attr_ltr:
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_ltr]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .dir_attr_done
+    and byte [r14 + NODE_STYLE_ALIGN], 0x7F
+.dir_attr_done:
+    add rsp, 16
 
     ; 2. Apply HTML5 UA defaults (includes [hidden], <template>, <dialog>, <code>/<pre> SFLAG_MONO)
     mov rdi, rbx
@@ -19730,7 +19821,8 @@ css_style_subtree:
     call str_eq_ci
     test eax, eax
     jz .after_leg_attrs
-    mov byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
+and byte [r14 + NODE_STYLE_ALIGN], ALIGN_RTL
+    or byte [r14 + NODE_STYLE_ALIGN], ALIGN_CENTER
 .after_leg_attrs:
     add rsp, 16
 

@@ -114,6 +114,8 @@ s_pseudo_fchild:  db "first-child", 0
 s_data_pfx:       db "data:", 0
 s_b64_marker:     db ";base64", 0
 s_tag_dl:         db "dl", 0
+s_tag_meta:       db "meta", 0
+s_tag_base:       db "base", 0
 s_tag_dt:         db "dt", 0
 s_tag_dd:         db "dd", 0
 s_tag_address:    db "address", 0
@@ -1683,7 +1685,10 @@ dom_set_attr:
 %define HP_DEC_LEN     1112
 %define HP_TMP_VP      1120
 %define HP_TMP_VL      1128
-%define HP_FRAME       1136
+%define HP_DOCMODE     1136     ; 1 = whole-document parse (tree construction adds html/head/body)
+%define HP_HTMLN       1144     ; node idx of <html> or -1
+%define HP_HEADN       1152     ; node idx of <head> or -1
+%define HP_FRAME       1168
 
 html_parse_into:
     push rbp
@@ -1700,6 +1705,12 @@ html_parse_into:
     mov [rbp - HP_LEN], rcx
     mov [rbp - HP_STACK_OFF], esi   ; stack[0] = root_idx
     mov qword [rbp - HP_SP], 1
+    xor eax, eax
+    test esi, esi
+    sete al
+    mov [rbp - HP_DOCMODE], rax
+    mov qword [rbp - HP_HTMLN], -1
+    mov qword [rbp - HP_HEADN], -1
 
     mov r12, rdx                ; html_ptr
     mov r13, rcx                ; html_len
@@ -1735,6 +1746,39 @@ html_parse_into:
     jz .main_loop
     mov rbx, rax                ; decoded_ptr
 
+    ; Document parse, body not started, insertion point is root/html/head:
+    ; blank text is dropped (kept in head); other text starts the body.
+    cmp qword [rbp - HP_DOCMODE], 0
+    je .tx_go
+    mov rax, [rbp - HP_DOC]
+    cmp dword [rax + DOC_BODY_NODE], -1
+    jne .tx_go
+    call .hp_top_tag
+    mov r8d, eax
+    cmp r8d, TAG_HEAD
+    je .tx_struct
+    cmp r8d, TAG_HTML
+    je .tx_struct
+    cmp qword [rbp - HP_SP], 1
+    jne .tx_go
+.tx_struct:
+    mov rcx, [rbp - HP_DEC_LEN]
+    mov rsi, rbx
+.tx_ws:
+    test rcx, rcx
+    jz .tx_blank
+    cmp byte [rsi], ' '
+    ja .tx_real
+    inc rsi
+    dec rcx
+    jmp .tx_ws
+.tx_blank:
+    cmp r8d, TAG_HEAD
+    je .tx_go
+    jmp .main_loop
+.tx_real:
+    call .hp_open_body
+.tx_go:
     ; Get current parent = stack[sp - 1]
     mov rax, [rbp - HP_SP]
     dec rax
@@ -1918,6 +1962,14 @@ html_parse_into:
     mov rsi, rbx
     call dom_tag_from_name
     mov r8d, eax                ; closing tag_id
+    ; Document parse: </body> and </html> do not close anything (later content stays in body)
+    cmp qword [rbp - HP_DOCMODE], 0
+    je .cl_search
+    cmp r8d, TAG_BODY
+    je .main_loop
+    cmp r8d, TAG_HTML
+    je .main_loop
+.cl_search:
 
     ; Search stack from sp-1 down to 1 (never pop root at 0)
     mov r9, [rbp - HP_SP]
@@ -1983,6 +2035,79 @@ html_parse_into:
     call dom_tag_from_name
     mov rbx, rax                ; tag_id
 
+    ; Implied html/head/body (document parse only): structural tags are
+    ; checked first, then head-only elements go to head, other elements start body.
+    cmp qword [rbp - HP_DOCMODE], 0
+    je .after_implied
+    cmp ebx, TAG_HTML
+    jne .im_nothtml
+    cmp qword [rbp - HP_HTMLN], -1
+    jne .skip_to_gt             ; second <html>: ignore
+    jmp .after_implied
+.im_nothtml:
+    cmp ebx, TAG_BODY
+    jne .im_ensure_html
+    mov rdi, [rbp - HP_DOC]
+    mov eax, [rdi + DOC_BODY_NODE]
+    cmp eax, -1
+    je .im_ensure_html
+    ; Late <body>: its attributes go onto the existing body (TAG_BR = void, never pushed).
+    ; shortcut: existing attributes are not kept over the new ones, fix if a page needs it
+    mov [rbp - HP_NEW_NODE], rax
+    mov ebx, TAG_BR
+    jmp .parse_attrs
+.im_ensure_html:
+    cmp qword [rbp - HP_HTMLN], -1
+    jne .im_have_html
+    mov edx, TAG_HTML
+    call .hp_make
+.im_have_html:
+    call .hp_top_tag
+    mov r8d, eax
+    cmp r8d, TAG_HTML
+    je .im_struct
+    cmp r8d, TAG_HEAD
+    jne .after_implied          ; inside body or another element: normal
+.im_struct:
+    mov rdi, [rbp - HP_DOC]
+    cmp dword [rdi + DOC_BODY_NODE], -1
+    jne .after_implied
+    cmp ebx, TAG_HEAD
+    jne .im_nothead
+    cmp qword [rbp - HP_HEADN], -1
+    jne .skip_to_gt             ; second <head>: ignore
+    jmp .after_implied
+.im_nothead:
+    cmp ebx, TAG_BODY
+    jne .im_other
+    cmp r8d, TAG_HEAD
+    jne .after_implied
+    dec qword [rbp - HP_SP]     ; <body> closes an open head
+    jmp .after_implied
+.im_other:
+    call .hp_is_head_el
+    test eax, eax
+    jz .im_bodyel
+    cmp r8d, TAG_HEAD
+    je .after_implied
+    cmp qword [rbp - HP_HEADN], -1
+    jne .im_reopen
+    mov edx, TAG_HEAD
+    call .hp_make
+    jmp .after_implied
+.im_reopen:
+    ; head was closed (</head>) but head-only content follows: put it back in head
+    mov rax, [rbp - HP_SP]
+    mov rcx, [rbp - HP_HEADN]
+    mov [rbp - HP_STACK_OFF + rax * 4], ecx
+    inc rax
+    mov [rbp - HP_SP], rax
+    jmp .after_implied
+.im_bodyel:
+    call .hp_open_body_from
+    jmp .after_implied
+
+.after_implied:
     ; HTML4/HTML5 standard implicit tag auto-closing rules:
     ; 1) Block start tags close an open <p> at top of stack
     ; 2) <li> closes an open <li>
@@ -2172,6 +2297,20 @@ html_parse_into:
     or dword [rdx + rcx + NODE_FLAGS], NFLAG_IS_SVG
     jmp .parse_attrs
 .chk_body2:
+    cmp ebx, TAG_HTML
+    jne .cb_head
+    mov rax, [rbp - HP_NEW_NODE]
+    mov [rbp - HP_HTMLN], rax
+    jmp .parse_attrs
+.cb_head:
+    cmp ebx, TAG_HEAD
+    jne .cb_body
+    mov rax, [rbp - HP_NEW_NODE]
+    cmp qword [rbp - HP_HEADN], -1
+    jne .parse_attrs
+    mov [rbp - HP_HEADN], rax
+    jmp .parse_attrs
+.cb_body:
     cmp ebx, TAG_BODY
     jne .parse_attrs
     mov rdi, [rbp - HP_DOC]
@@ -2468,6 +2607,107 @@ html_parse_into:
     add r14, r15
     ; Skip past closing </script...> / </style...>
     jmp .skip_to_gt
+
+; --- helpers for implied elements (frame-relative, called from the loop above) ---
+; eax = tag id of the element on top of the open-element stack (0 for the document)
+.hp_top_tag:
+    mov rax, [rbp - HP_SP]
+    dec rax
+    mov ecx, [rbp - HP_STACK_OFF + rax * 4]
+    mov rdx, [rbp - HP_DOC]
+    mov rdx, [rdx + DOC_NODES_PTR]
+    shl rcx, 7
+    mov eax, [rdx + rcx + NODE_TAG_ID]
+    ret
+; Create element edx (html/head/body) under the stack top and push it.
+.hp_make:
+    mov rax, [rbp - HP_SP]
+    dec rax
+    mov ecx, [rbp - HP_STACK_OFF + rax * 4]
+    mov rdi, [rbp - HP_DOC]
+    mov esi, NODE_ELEMENT
+    push rdx
+    call dom_alloc_node
+    pop rdx
+    test rax, rax
+    js .hpm_ret
+    mov rcx, [rbp - HP_SP]
+    cmp rcx, 255
+    jae .hpm_ret
+    mov [rbp - HP_STACK_OFF + rcx * 4], eax
+    inc rcx
+    mov [rbp - HP_SP], rcx
+    mov rdi, [rbp - HP_DOC]
+    cmp edx, TAG_HTML
+    jne .hpm_head
+    mov [rbp - HP_HTMLN], rax
+    ret
+.hpm_head:
+    cmp edx, TAG_HEAD
+    jne .hpm_body
+    mov [rbp - HP_HEADN], rax
+    ret
+.hpm_body:
+    cmp dword [rdi + DOC_BODY_NODE], -1
+    jne .hpm_ret
+    mov [rdi + DOC_BODY_NODE], eax
+.hpm_ret:
+    ret
+; Start the body from the current insertion point (root, html or head). Keeps rbx.
+.hp_open_body:
+    cmp qword [rbp - HP_HTMLN], -1
+    jne .hob_h
+    mov edx, TAG_HTML
+    call .hp_make
+.hob_h:
+    call .hp_top_tag
+    mov r8d, eax
+.hp_open_body_from:
+    cmp r8d, TAG_HEAD
+    jne .hob_mk
+    dec qword [rbp - HP_SP]
+.hob_mk:
+    mov edx, TAG_BODY
+    jmp .hp_make
+; eax = 1 if the tag being opened (rbx, name in frame) belongs in head. r8d = top tag.
+.hp_is_head_el:
+    mov eax, 1
+    cmp ebx, TAG_TITLE
+    je .hhe_ret
+    cmp ebx, TAG_STYLE
+    je .hhe_ret
+    cmp ebx, TAG_SCRIPT
+    je .hhe_ret
+    cmp ebx, TAG_LINK
+    je .hhe_ret
+    cmp ebx, TAG_TEMPLATE
+    je .hhe_ret
+    xor eax, eax
+    cmp ebx, TAG_NOSCRIPT
+    jne .hhe_unk
+    cmp r8d, TAG_HEAD           ; <noscript> belongs in head only when head is open
+    sete al
+    ret
+.hhe_unk:
+    cmp ebx, TAG_UNKNOWN
+    jne .hhe_ret
+    push r8
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_meta]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .hhe_pop
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_base]
+    mov ecx, 4
+    call str_eq_ci
+.hhe_pop:
+    pop r8
+.hhe_ret:
+    ret
 
 .done:
     xor eax, eax
