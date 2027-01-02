@@ -3581,9 +3581,16 @@ browser_load_css_masks:
     test rax, rax
     jz .m_snext
     test dword [rax + CE_POS_MASK], CEPM_HAS_MASK_MAIN
-    jz .m_snext
+    jz .m_chk_bgurl
     mov rsi, [rax + CE_MASK_URL_PTR]
     mov edx, [rax + CE_MASK_URL_LEN]
+    jmp .m_have_url
+.m_chk_bgurl:
+    mov edx, [rax + CE_BG_URL_LEN]
+    cmp edx, 5
+    jl .m_snext
+    mov rsi, [rax + CE_BG_URL_PTR]
+.m_have_url:
     test rsi, rsi
     jz .m_snext
     cmp edx, 5
@@ -3798,6 +3805,10 @@ browser_load_css_masks:
     push rax
     cmp dword [rdi], 0x474E5089
     je .m_png
+    cmp word [rdi], 0xD8FF
+    je .m_jpeg
+    cmp dword [rdi], 0x46464952 ; "RIFF" (WebP)
+    je .m_webp
     cmp dword [rdi], 0x38464947
     je .m_gif
     ; SVG XML (skip leading ws)
@@ -3825,6 +3836,17 @@ browser_load_css_masks:
     lea r8,  [rax + IMG_HEIGHT]
     lea r9,  [rax + IMG_ALLOC_SIZE]
     call png_decode
+    jmp .m_dec_done
+.m_jpeg:
+    lea rdx, [rax + IMG_PIXELS]
+    lea rcx, [rax + IMG_WIDTH]
+    lea r8,  [rax + IMG_HEIGHT]
+    lea r9,  [rax + IMG_ALLOC_SIZE]
+    call jpeg_decode
+    jmp .m_dec_done
+.m_webp:
+    mov rdx, rax
+    call webp_decode
     jmp .m_dec_done
 .m_gif:
     mov rdx, rax
@@ -3865,9 +3887,9 @@ browser_load_css_masks:
     test rax, rax
     jz .m_bnext
     test dword [rax + CE_POS_MASK], CEPM_HAS_MASK_MAIN
-    jz .m_bnext
+    jz .m_bind_bg
     cmp [rax + CE_MASK_URL_LEN], r10d
-    jne .m_bnext
+    jne .m_bind_bg
     push rax
     push rcx
     push r9
@@ -3882,9 +3904,39 @@ browser_load_css_masks:
     pop rcx
     pop rax
     test edx, edx
-    jnz .m_bnext
+    jnz .m_bind_bg
     mov edx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 24]
     mov [rax + CE_MASK_IMG_IDX], edx
+.m_bind_bg:
+    cmp [rax + CE_BG_URL_LEN], r10d
+    jne .m_bnext
+    push rax
+    push rcx
+    push r9
+    push r10
+    mov rdi, [rax + CE_BG_URL_PTR]
+    mov rsi, r9
+    mov rdx, r10
+    call str_ncmp
+    mov edx, eax
+    pop r10
+    pop r9
+    pop rcx
+    pop rax
+    test edx, edx
+    jnz .m_bnext
+    ; Bind decoded CSS background-image index into NODE_IMG_INDEX (for non-IMG/SVG elements)
+    mov r8, rcx
+    shl r8, 7
+    add r8, [r12 + DOC_NODES_PTR]
+    cmp dword [r8 + NODE_TAG_ID], TAG_IMG
+    je .m_bnext
+    cmp dword [r8 + NODE_TAG_ID], TAG_SVG
+    je .m_bnext
+    mov edx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 24]
+    dec edx
+    mov [r8 + NODE_IMG_INDEX], edx
+    or dword [r8 + NODE_FLAGS], NFLAG_IMG_LOADED
 .m_bnext:
     inc ecx
     jmp .m_bind

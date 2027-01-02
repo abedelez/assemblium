@@ -3088,13 +3088,15 @@ dom_node_matches_simple:
     jz .no
     jmp .parts
 
-    ; --- Pseudo-class selector (:link, :root, :first-child) ---
+    ; --- Pseudo-class selector (:link, :root, :first-child, :not(...), :is(...), :where(...)) ---
 .part_pseudo:
     mov r8, r15
 .pp_scan:
     cmp r15, r13
     jae .pp_end
     movzx eax, byte [r12 + r15]
+    cmp al, '('
+    je .pp_func
     cmp al, '.'
     je .pp_end
     cmp al, '#'
@@ -3105,6 +3107,72 @@ dom_node_matches_simple:
     je .pp_end
     inc r15
     jmp .pp_scan
+.pp_func:
+    ; Functional pseudo-class name in [r12+r8 .. r12+r15], args inside (...)
+    mov r9, r15
+    sub r9, r8                  ; func name len
+    inc r15                     ; skip '('
+    mov r10, r15                ; arg_start
+    mov ecx, 1                  ; paren depth
+.ppf_scan:
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, '('
+    jne .ppf_rp
+    inc ecx
+    jmp .ppf_next
+.ppf_rp:
+    cmp al, ')'
+    jne .ppf_next
+    dec ecx
+    jz .ppf_close
+.ppf_next:
+    inc r15
+    jmp .ppf_scan
+.ppf_close:
+    mov r11, r15
+    sub r11, r10                ; arg_len
+    inc r15                     ; consume ')'
+    ; Check :not(...)
+    cmp r9, 3
+    jne .ppf_chk_is
+    movzx eax, byte [r12 + r8]
+    or al, 0x20
+    cmp al, 'n'
+    jne .ppf_chk_is
+    movzx eax, byte [r12 + r8 + 1]
+    or al, 0x20
+    cmp al, 'o'
+    jne .ppf_chk_is
+    movzx eax, byte [r12 + r8 + 2]
+    or al, 0x20
+    cmp al, 't'
+    jne .ppf_chk_is
+    ; Evaluate :not(inner): match fails if inner matches!
+    mov rdi, rbx
+    mov rsi, [rsp + 16]
+    lea rdx, [r12 + r10]
+    mov rcx, r11
+    call dom_node_matches_simple
+    test eax, eax
+    jnz .no
+    jmp .parts
+.ppf_chk_is:
+    ; Check :is(...) or :where(...)
+    cmp r9, 2
+    je .ppf_is_go
+    cmp r9, 5
+    jne .no
+.ppf_is_go:
+    mov rdi, rbx
+    mov rsi, [rsp + 16]
+    lea rdx, [r12 + r10]
+    mov rcx, r11
+    call dom_node_matches_simple
+    test eax, eax
+    jz .no
+    jmp .parts
 .pp_end:
     mov r9, r15
     sub r9, r8

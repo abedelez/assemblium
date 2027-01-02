@@ -7060,6 +7060,9 @@ svg_render_dom_node:
     call css_get_ext
     test rax, rax
     jz .css_done
+    ; Explicit width:0 or height:0 (e.g. aria-hidden sprite <svg style="width:0;height:0">) -> invisible!
+    test dword [rax + CE_POS_MASK], (0x00000020 | 0x00004000)
+    jnz .fail
     mov ecx, [rax + CE_WIDTH]
     test ecx, ecx
     jg .css_w_clamp

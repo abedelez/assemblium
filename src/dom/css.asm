@@ -224,6 +224,9 @@ cp_bg_color:        db "background-color", 0
 cp_bg_image:        db "background-image", 0
 cp_bg_pos:          db "background-position", 0
 cp_bg_repeat:       db "background-repeat", 0
+cp_bg_size:         db "background-size", 0
+cv_cover:           db "cover", 0
+cv_contain:         db "contain", 0
 cp_bg_attach:       db "background-attachment", 0
 cp_display:         db "display", 0
 cp_margin:          db "margin", 0
@@ -845,7 +848,7 @@ named_colors:
 section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
-global css_get_ext, css_get_fontface_url, css_get_import_url, css_set_viewport
+global css_get_ext, css_get_fontface_url, css_get_import_url, css_set_viewport, css_eval_media
 
 ; ============================================================================
 ; css_set_viewport(edi=w, esi=h)
@@ -6786,6 +6789,13 @@ css_parse_inline_prop:
     jnz .do_bg_repeat
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_bg_size]
+    mov ecx, 15
+    call str_eq_ci
+    test eax, eax
+    jnz .do_bg_size
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_mask_image]
     mov ecx, 10
     call str_eq_ci
@@ -7825,6 +7835,46 @@ css_parse_inline_prop:
     and dword [r8 + CE_POS_MASK], ~CEPM_BG_NOREPEAT
     jmp .done
 
+.do_bg_size:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_cover]
+    mov ecx, 5
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .dbs_contain
+    mov dword [r8 + CE_BG_SIZE_W], -999999
+    jmp .done
+.dbs_contain:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_contain]
+    mov ecx, 7
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .dbs_len
+    mov dword [r8 + CE_BG_SIZE_W], -999998
+    jmp .done
+.dbs_len:
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call css_parse_strict_signed_px
+    pop r8
+    test edx, edx
+    jz .done
+    test eax, eax
+    jle .done
+    mov [r8 + CE_BG_SIZE_W], eax
+    jmp .done
+
 .do_display:
     mov rdi, r14
     mov rsi, r15
@@ -8098,23 +8148,26 @@ css_parse_inline_prop:
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
+    mov dword [r8 + CE_PT_PCT], 0
+    mov dword [r8 + CE_PB_PCT], 0
     or dword [r8 + CE_POS_MASK], (CEPM_PT_SET | CEPM_PB_SET | CEPM_PL_SET | CEPM_PR_SET)
     jmp .done
 .do_p_top:
     mov rdi, r14
     mov rsi, r15
-    call css_parse_strict_signed_px
-    test edx, edx
-    jz .done
-    test eax, eax
+    call css_parse_atom_len_ex
+    cmp edx, 2
+    jne .do_p_top_px
+    test rax, rax
     js .done
-    mov [rbx + NODE_STYLE_P_TOP], eax
+    mov dword [rbx + NODE_STYLE_P_TOP], 0
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
+    mov [r8 + CE_PT_PCT], eax
     or dword [r8 + CE_POS_MASK], CEPM_PT_SET
     jmp .done
-.do_p_bot:
+.do_p_top_px:
     mov rdi, r14
     mov rsi, r15
     call css_parse_strict_signed_px
@@ -8122,10 +8175,95 @@ css_parse_inline_prop:
     jz .done
     test eax, eax
     js .done
+    ; If calc(...) contained '%', convert vp-based px back to exact pct*100 (CE_PT_PCT)
+    ; so aspect-ratio boxes (e.g. padding-top: calc(9/16 * 100%)) scale to actual box width!
+    xor ecx, ecx
+.pt_chk_pct:
+    cmp rcx, r15
+    jae .pt_store_px
+    cmp byte [r14 + rcx], '%'
+    je .pt_from_calc_pct
+    inc rcx
+    jmp .pt_chk_pct
+.pt_from_calc_pct:
+    push rax
+    call _css_vp_w
+    mov ecx, eax
+    pop rax
+    test ecx, ecx
+    jle .pt_store_px
+    imul rax, 10000
+    xor edx, edx
+    div rcx
+    mov dword [rbx + NODE_STYLE_P_TOP], 0
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov [r8 + CE_PT_PCT], eax
+    or dword [r8 + CE_POS_MASK], CEPM_PT_SET
+    jmp .done
+.pt_store_px:
+    mov [rbx + NODE_STYLE_P_TOP], eax
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov dword [r8 + CE_PT_PCT], 0
+    or dword [r8 + CE_POS_MASK], CEPM_PT_SET
+    jmp .done
+.do_p_bot:
+    mov rdi, r14
+    mov rsi, r15
+    call css_parse_atom_len_ex
+    cmp edx, 2
+    jne .do_p_bot_px
+    test rax, rax
+    js .done
+    mov dword [rbx + NODE_STYLE_P_BOT], 0
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov [r8 + CE_PB_PCT], eax
+    or dword [r8 + CE_POS_MASK], CEPM_PB_SET
+    jmp .done
+.do_p_bot_px:
+    mov rdi, r14
+    mov rsi, r15
+    call css_parse_strict_signed_px
+    test edx, edx
+    jz .done
+    test eax, eax
+    js .done
+    xor ecx, ecx
+.pb_chk_pct:
+    cmp rcx, r15
+    jae .pb_store_px
+    cmp byte [r14 + rcx], '%'
+    je .pb_from_calc_pct
+    inc rcx
+    jmp .pb_chk_pct
+.pb_from_calc_pct:
+    push rax
+    call _css_vp_w
+    mov ecx, eax
+    pop rax
+    test ecx, ecx
+    jle .pb_store_px
+    imul rax, 10000
+    xor edx, edx
+    div rcx
+    mov dword [rbx + NODE_STYLE_P_BOT], 0
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov [r8 + CE_PB_PCT], eax
+    or dword [r8 + CE_POS_MASK], CEPM_PB_SET
+    jmp .done
+.pb_store_px:
     mov [rbx + NODE_STYLE_P_BOT], eax
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
+    mov dword [r8 + CE_PB_PCT], 0
     or dword [r8 + CE_POS_MASK], CEPM_PB_SET
     jmp .done
 .do_p_left:
@@ -8824,8 +8962,19 @@ css_parse_inline_prop:
 .do_border_rad_corner:
     mov r9d, 1                  ; corner_only = 1 (don't erase existing radius with 0)
 .br_parse:
-    ; Extract first token (respecting parens for calc/min/max)
-    xor rcx, rcx
+    ; Scan up to 4 space-separated corner tokens (before '/') and take max corner radius
+    xor r10, r10                ; pos = 0
+    xor r11d, r11d              ; best_radius = 0
+.br_next_tok:
+    cmp r10, r15
+    jae .br_all_done
+    movzx eax, byte [r14 + r10]
+    cmp al, ' '
+    jbe .br_skip_ws
+    cmp al, '/'
+    je .br_all_done
+    ; Extract one token (respecting parens for calc/min/max)
+    mov rcx, r10
     xor r8d, r8d
 .br_tok:
     cmp rcx, r15
@@ -8854,29 +9003,31 @@ css_parse_inline_prop:
     jmp .br_tok
 .br_got_tok:
     push r9
-    mov rdi, r14
+    push r10
+    push r11
+    push rcx
+    lea rdi, [r14 + r10]
     mov rsi, rcx
+    sub rsi, r10
     call css_parse_atom_len_ex
+    pop rcx
+    pop r11
+    pop r10
     pop r9
+    mov r10, rcx
     cmp edx, 2
     je .br_pct
     cmp edx, 1
     je .br_px
-    push r9
-    mov rdi, r14
-    mov rsi, r15
-    call css_parse_length
-    pop r9
-    jmp .br_clamp
+    jmp .br_next_tok
 .br_pct:
-    ; Percentage radius: >= 50% -> 127 (full circle/pill, clamped to min(w,h)/2 at paint time)
     cmp rax, 5000
     jl .br_pct_sm
     mov eax, 127
-    jmp .br_store
+    jmp .br_upd
 .br_pct_sm:
     test rax, rax
-    jle .br_zero
+    jle .br_next_tok
     xor edx, edx
     mov ecx, 100
     div rcx
@@ -8886,15 +9037,21 @@ css_parse_inline_prop:
     jmp .br_clamp
 .br_px:
     test rax, rax
-    jg .br_clamp
-.br_zero:
-    xor eax, eax
-    jmp .br_store
+    jle .br_next_tok
 .br_clamp:
     cmp rax, 127
-    jbe .br_store
+    jbe .br_upd
     mov eax, 127
-.br_store:
+.br_upd:
+    cmp eax, r11d
+    jbe .br_next_tok
+    mov r11d, eax
+    jmp .br_next_tok
+.br_skip_ws:
+    inc r10
+    jmp .br_next_tok
+.br_all_done:
+    mov eax, r11d
     test r9d, r9d
     jz .br_write
     test eax, eax
@@ -10830,15 +10987,7 @@ css_parse_inline_prop:
     pop r8
     test eax, eax
     jnz .ws_pre
-    mov rdi, r14
-    mov rsi, r15
-    lea rdx, [rel cv_pre_wrap]
-    mov ecx, 8
-    push r8
-    call str_eq_ci
-    pop r8
-    test eax, eax
-    jnz .ws_pre
+    ; CSS Text Level 3: white-space: pre-wrap allows line wrapping and preserves element font (NOT CEPM_WS_PRE!)
     mov rdi, r14
     mov rsi, r15
     lea rdx, [rel cv_nowrap]
@@ -10926,7 +11075,38 @@ css_parse_inline_prop:
     pop r8
     test edx, edx
     jz .done
-    jmp .dw_px
+    ; Detect calc(100% - Npx) pattern (contains "100%" and evaluates to vp_w - N):
+    ; encode as -(1000000 + N) so layout resolves against actual containing block width without colliding with >100% widths!
+    cmp r15, 10
+    jb .dw_px
+    xor ecx, ecx
+.dw_f100:
+    lea edx, [ecx + 4]
+    cmp rdx, r15
+    ja .dw_px
+    cmp dword [r14 + rcx], 0x25303031 ; "100%"
+    je .dw_is_100
+    inc ecx
+    jmp .dw_f100
+.dw_is_100:
+    push rax
+    push r8
+    call _css_vp_w
+    mov ecx, eax
+    pop r8
+    pop rax
+    cmp eax, ecx
+    jge .dw_px
+    sub ecx, eax                ; sub_px = vp_w - eval_px
+    cmp ecx, 1
+    jl .dw_px
+    cmp ecx, 400
+    jg .dw_px
+    add ecx, 1000000
+    neg ecx
+    mov [r8 + CE_WIDTH], ecx
+    and dword [r8 + CE_POS_MASK], ~CEPM_WIDTH_ZERO
+    jmp .done
 .dw_parse:
     mov rdi, r14
     mov rsi, r15
@@ -10999,6 +11179,30 @@ css_parse_inline_prop:
     jz .done
     test eax, eax
     js .done
+    ; If min-width contains '%' (e.g. 50% or calc(50% - 6px)), store as negative pct*100
+    ; relative to _css_vp_w so layout resolves against the actual containing block width!
+    xor ecx, ecx
+.dmw_chk_pct:
+    cmp rcx, r15
+    jae .dmw_store_px
+    cmp byte [r14 + rcx], '%'
+    je .dmw_pct
+    inc rcx
+    jmp .dmw_chk_pct
+.dmw_pct:
+    push rax
+    push r8
+    call _css_vp_w
+    mov ecx, eax
+    pop r8
+    pop rax
+    test ecx, ecx
+    jle .dmw_store_px
+    imul rax, 10000
+    xor edx, edx
+    div rcx
+    neg eax
+.dmw_store_px:
     mov [r8 + CE_MIN_W], eax
     jmp .done
 
@@ -11937,7 +12141,7 @@ _css_parse_scale_1000:
     imul eax, eax, 10
     ret
 .zero:
-    xor eax, eax
+    mov eax, -1                 ; explicit scale(0) / scaleX(0) / scaleY(0) (distinct from unset 0)
 .ret:
     ret
 
@@ -12809,10 +13013,23 @@ css_apply_pseudo_decls:
     mov [r15 + 32], eax
 
 .pm_h:
-    ; Merge height (if > 0)
+    ; Merge height (if > 0) or percentage padding-top/bottom (aspect-ratio spacer ::before { padding-top: 56.25% })
     mov eax, [r14 + CE_HEIGHT]
     test eax, eax
+    jg .pm_h_set
+    mov eax, [r14 + CE_PT_PCT]
+    add eax, [r14 + CE_PB_PCT]
+    test eax, eax
+    jle .pm_h_pxpad
+    neg eax                     ; negative = -(pct * 100) resolved against containing width in layout.asm!
+    mov [r15 + 36], eax
+    jmp .pm_flags
+.pm_h_pxpad:
+    mov eax, [rsp + NODE_STYLE_P_TOP]
+    add eax, [rsp + NODE_STYLE_P_BOT]
+    test eax, eax
     jle .pm_flags
+.pm_h_set:
     mov [r15 + 36], eax
 
 .pm_flags:
@@ -12864,7 +13081,7 @@ css_apply_pseudo_decls:
     mov [rbx + 4], ecx
 
 .pm_mark_box:
-    ; Mark CEPM_BEF_BOX / CEPM_AFT_BOX ONLY when CEPF_HAS_CONTENT is set AND box has border or bg!
+    ; Mark CEPM_BEF_BOX / CEPM_AFT_BOX when CEPF_HAS_CONTENT is set AND box has border, bg, or height/aspect-ratio!
     test dword [rbx], CEPF_HAS_CONTENT
     jz .done
     mov eax, [r15 + 0]
@@ -12872,6 +13089,7 @@ css_apply_pseudo_decls:
     or eax, [r15 + 8]
     or eax, [r15 + 12]
     or eax, [r15 + 32]
+    or eax, [r15 + 36]
     jz .done
     cmp dword [rsp + 504], 1
     jne .mk_aft
