@@ -836,6 +836,41 @@ def test_v10_youtube_webcomponents():
     subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
 
 
+def _shot_html(html, w=400, h=300, name="p.html"):
+    """Render own HTML text (file://) headless and return the RGB image."""
+    with tempfile.TemporaryDirectory() as td:
+        hp = os.path.join(td, name)
+        open(hp, "w").write(html)
+        png = os.path.join(td, "o.png")
+        run_cmd([BIN, "--headless", "--width", str(w), "--height", str(h), "--screenshot", png, f"file://{hp}"], check=True, timeout=40)
+        im = Image.open(png).convert("RGB")
+        im.load()
+        return im
+
+
+def test_grid_items_stretch_to_row_height():
+    # Grid items default to align-self:stretch: a short cell with a background grows to the row height;
+    # a cell with a definite height does not; align-items:start keeps the natural height.
+    def page(extra=""):
+        return ("<!DOCTYPE html><body style='margin:0;font:16px sans-serif'><div style='width:300px;display:grid;"
+                f"grid-template-columns:repeat(3,1fr);gap:0;{extra}'>"
+                "<div style='background:#c33'>a<br>b<br>c</div><div style='background:#3c3'>x</div>"
+                "<div style='background:#33c;height:20px'>y</div></div>")
+    def col_h(im, x, c):
+        n = 0
+        while n < 200 and im.getpixel((x, n)) == c:
+            n += 1
+        return n
+    im = _shot_html(page(), 400, 200)
+    tall = col_h(im, 50, (204, 51, 51))
+    assert tall > 40, "tall cell drawn"
+    assert col_h(im, 150, (51, 204, 51)) == tall, "short cell stretches to the row height"
+    assert col_h(im, 250, (51, 51, 204)) == 20, "cell with height stays 20px"
+    im = _shot_html(page("align-items:start"), 400, 200)
+    assert col_h(im, 150, (51, 204, 51)) < tall, "align-items:start does not stretch"
+    print("[PASS] grid: items stretch to the row height unless height is set or align-items:start")
+
+
 if __name__ == "__main__":
     print("=== Running Assemblium v0.11.0 Test Suite ===")
     test_authenticity()
@@ -874,4 +909,5 @@ if __name__ == "__main__":
     test_v10_mcp_actions()
     test_v10_scraping_net()
     test_v10_youtube_webcomponents()
+    test_grid_items_stretch_to_row_height()
     print("=== ALL TESTS PASSED ===")
