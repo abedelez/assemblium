@@ -68,7 +68,8 @@ SRCS_COMMON := \
 	src/render/a11y.asm \
 	src/render/devtools.asm \
 	src/media/audio.asm \
-	src/cli/markdown.asm
+	src/cli/markdown.asm \
+	src/ui/textedit.asm
 
 SRCS_LINUX := \
 	src/sys.asm \
@@ -78,7 +79,8 @@ SRCS_LINUX := \
 	src/sys/alsa.asm \
 	src/sys/storage.asm \
 	src/render/x11.asm \
-	src/render/wayland.asm
+	src/render/wayland.asm \
+	src/ui/clipboard.asm
 
 SRCS_WIN64 := \
 	src/sys/win64/sys_win64.asm \
@@ -86,7 +88,8 @@ SRCS_WIN64 := \
 	src/sys/win64/win64_threads.asm \
 	src/sys/win64/win64_audio.asm \
 	src/sys/win64/win64_storage.asm \
-	src/sys/win64/win64_isolation.asm
+	src/sys/win64/win64_isolation.asm \
+	src/sys/win64/win64_clipboard.asm
 
 SRCS_MACOS := \
 	src/sys/macos/sys_macos.asm \
@@ -94,7 +97,8 @@ SRCS_MACOS := \
 	src/sys/macos/macos_threads.asm \
 	src/sys/macos/macos_audio.asm \
 	src/sys/macos/macos_storage.asm \
-	src/sys/macos/macos_isolation.asm
+	src/sys/macos/macos_isolation.asm \
+	src/sys/macos/macos_clipboard.asm
 
 SRCS       := $(SRCS_COMMON) $(SRCS_LINUX)
 OBJS       := $(patsubst src/%.asm,build/rel/%.o,$(SRCS))

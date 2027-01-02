@@ -5,9 +5,10 @@
 %include "abi.inc"
 
 extern sys_socket, sys_connect, sys_openat, sys_read, sys_close, sys_poll
-extern sys_write_all, sys_read_full
+extern sys_write_all, sys_read_full, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_ncmp
+extern clipboard_local_get
 
 section .rodata
 env_display:        db "DISPLAY=", 0
@@ -19,10 +20,36 @@ mit_cookie_name:    db "MIT-MAGIC-COOKIE-1", 0
 atom_wm_protocols:  db "WM_PROTOCOLS"
 atom_wm_delete:     db "WM_DELETE_WINDOW"
 default_title:      db "Assemblium"
+atom_clip_s:        db "CLIPBOARD"
+atom_primary_s:     db "PRIMARY"
+atom_targets_s:     db "TARGETS"
+atom_utf8_s:        db "UTF8_STRING"
+atom_text_s:        db "TEXT"
+atom_tplain_s:      db "text/plain"
+atom_tplain_u8_s:   db "text/plain;charset=utf-8"
+atom_prop_s:        db "ASSEMBLIUM_SELECTION"
+
+section .bss
+align 4
+g_x11_fd:           resd 1
+g_x11_win:          resd 1
+g_atom_clipboard:   resd 1
+g_atom_primary:     resd 1
+g_atom_targets:     resd 1
+g_atom_utf8:        resd 1
+g_atom_text:        resd 1
+g_atom_tplain:      resd 1
+g_atom_tplain_u8:   resd 1
+g_atom_prop:        resd 1
+g_x11_own_clip:     resd 1
+g_x11_own_primary:  resd 1
+align 16
+g_x11_serv_buf:     resb 16416
 
 section .text
 
 global x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
+global x11_clipboard_set, x11_clipboard_get
 
 ; ============================================================================
 ; Internal helper: x11_intern_atom(rdi=x11_ptr, rsi=name_ptr, rdx=name_len) -> eax = atom (0 on err)
@@ -135,6 +162,10 @@ x11_connect:
     pop rsi
     mov rbx, [rbp - XC_X11]
     mov dword [rbx + X11_FD], -1
+    mov dword [rel g_x11_fd], -1
+    mov dword [rel g_x11_win], 0
+    mov dword [rel g_x11_own_clip], 0
+    mov dword [rel g_x11_own_primary], 0
     mov eax, [rbp - XC_WIDTH]
     mov [rbx + X11_WIDTH], eax
     mov eax, [rbp - XC_HEIGHT]
@@ -395,6 +426,7 @@ x11_connect:
     test rax, rax
     js .fail
     mov [rbx + X11_FD], eax
+    mov [rel g_x11_fd], eax
 
     lea rdi, [rbp - XC_SOCKADDR]
     mov esi, 112
@@ -589,10 +621,60 @@ x11_connect:
     call x11_intern_atom
     mov [rbx + X11_WM_DELETE_WIN], eax
 
+    ; Clipboard / selection atoms
+    mov rdi, rbx
+    lea rsi, [rel atom_clip_s]
+    mov edx, 9
+    call x11_intern_atom
+    mov [rel g_atom_clipboard], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_primary_s]
+    mov edx, 7
+    call x11_intern_atom
+    mov [rel g_atom_primary], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_targets_s]
+    mov edx, 7
+    call x11_intern_atom
+    mov [rel g_atom_targets], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_utf8_s]
+    mov edx, 11
+    call x11_intern_atom
+    mov [rel g_atom_utf8], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_text_s]
+    mov edx, 4
+    call x11_intern_atom
+    mov [rel g_atom_text], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_tplain_s]
+    mov edx, 10
+    call x11_intern_atom
+    mov [rel g_atom_tplain], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_tplain_u8_s]
+    mov edx, 24
+    call x11_intern_atom
+    mov [rel g_atom_tplain_u8], eax
+
+    mov rdi, rbx
+    lea rsi, [rel atom_prop_s]
+    mov edx, 20
+    call x11_intern_atom
+    mov [rel g_atom_prop], eax
+
     ; 9. CreateWindow (opcode 1)
     mov eax, [rbx + X11_RES_BASE]
     or eax, 1
     mov [rbx + X11_WIN_ID], eax
+    mov [rel g_x11_win], eax
 
     lea r12, [rbp - XC_REQBUF]
     mov rdi, r12
@@ -616,8 +698,9 @@ x11_connect:
     mov dword [r12 + 24], 0     ; CopyFromParent visual
     mov dword [r12 + 28], 0x00000802    ; CWBackPixel(0x2) | CWEventMask(0x800)
     mov dword [r12 + 32], 0x001E242B    ; back_pixel
-    ; EventMask: KeyPress(1) | ButtonPress(4) | PointerMotion(0x40) | Exposure(0x8000) | StructureNotify(0x20000)
-    mov dword [r12 + 36], 0x00028045
+    ; EventMask: KeyPress(1) | ButtonPress(4) | ButtonRelease(8) | PointerMotion(0x40) |
+    ;            Button1Motion(0x100) | Exposure(0x8000) | StructureNotify(0x20000)
+    mov dword [r12 + 36], 0x0002814D
 
     mov edi, [rbx + X11_FD]
     mov rsi, r12
@@ -893,6 +976,558 @@ x11_present:
     ret
 
 ; ============================================================================
+; Internal: x11_handle_selection_clear(rdi=packet_ptr)
+; ============================================================================
+x11_handle_selection_clear:
+    mov eax, [rdi + 12]         ; selection atom
+    cmp eax, [rel g_atom_clipboard]
+    jne .chk_prim
+    mov dword [rel g_x11_own_clip], 0
+    ret
+.chk_prim:
+    cmp eax, [rel g_atom_primary]
+    jne .done
+    mov dword [rel g_x11_own_primary], 0
+.done:
+    ret
+
+; ============================================================================
+; Internal: x11_serve_selection_request(rdi=packet_ptr)
+; Handles a SelectionRequest event and answers with SelectionNotify.
+; ============================================================================
+x11_serve_selection_request:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72                 ; locals: [rbp-112..rbp-41]
+
+    mov rbx, rdi                ; request packet
+    mov r13d, [rbx + 12]        ; requestor window
+    mov r14d, [rbx + 24]        ; requested property atom
+    mov r15d, [rbx + 20]        ; requested target atom
+    mov eax, [rbx + 16]         ; selection atom
+    xor r12d, r12d
+    cmp eax, [rel g_atom_clipboard]
+    jne .chk_prim
+    cmp dword [rel g_x11_own_clip], 0
+    je .deny
+    jmp .we_own
+.chk_prim:
+    cmp eax, [rel g_atom_primary]
+    jne .deny
+    cmp dword [rel g_x11_own_primary], 0
+    je .deny
+    mov r12d, 1
+.we_own:
+    test r13d, r13d
+    jz .deny
+    test r14d, r14d
+    jz .deny
+    cmp r15d, [rel g_atom_targets]
+    je .targets
+    cmp r15d, [rel g_atom_utf8]
+    je .text
+    cmp r15d, 31                ; XA_STRING
+    je .text
+    cmp r15d, [rel g_atom_text]
+    je .text
+    cmp r15d, [rel g_atom_tplain]
+    je .text
+    cmp r15d, [rel g_atom_tplain_u8]
+    je .text
+    jmp .deny
+
+.targets:
+    lea rdi, [rel g_x11_serv_buf]
+    mov esi, 48
+    call mem_zero
+    lea rdi, [rel g_x11_serv_buf]
+    mov byte [rdi], 18          ; ChangeProperty
+    mov byte [rdi + 1], 0       ; Replace
+    mov word [rdi + 2], 12      ; 48 bytes = 12 dwords
+    mov [rdi + 4], r13d         ; window = requestor
+    mov [rdi + 8], r14d         ; property
+    mov dword [rdi + 12], 4     ; XA_ATOM
+    mov byte [rdi + 16], 32
+    mov byte [rdi + 17], 0
+    mov word [rdi + 18], 0
+    mov dword [rdi + 20], 6     ; 6 atoms
+    mov eax, [rel g_atom_targets]
+    mov [rdi + 24], eax
+    mov eax, [rel g_atom_utf8]
+    mov [rdi + 28], eax
+    mov dword [rdi + 32], 31
+    mov eax, [rel g_atom_text]
+    mov [rdi + 36], eax
+    mov eax, [rel g_atom_tplain]
+    mov [rdi + 40], eax
+    mov eax, [rel g_atom_tplain_u8]
+    mov [rdi + 44], eax
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rel g_x11_serv_buf]
+    mov edx, 48
+    call sys_write_all
+    test rax, rax
+    js .deny
+    jmp .notify_ok
+
+.text:
+    mov edi, r12d
+    call clipboard_local_get   ; rax=ptr, edx=len
+    mov [rbp - 96], rax
+    mov ecx, edx
+    test ecx, ecx
+    jns .len_ok
+    xor ecx, ecx
+.len_ok:
+    cmp ecx, 16384
+    jbe .len_cap
+    mov ecx, 16384
+.len_cap:
+    mov [rbp - 104], ecx
+    lea eax, [ecx + 3]
+    and eax, ~3
+    add eax, 24
+    mov [rbp - 112], eax        ; total request bytes
+    lea rdi, [rel g_x11_serv_buf]
+    mov esi, eax
+    call mem_zero
+    lea rdi, [rel g_x11_serv_buf]
+    mov byte [rdi], 18          ; ChangeProperty
+    mov byte [rdi + 1], 0       ; Replace
+    mov eax, [rbp - 112]
+    shr eax, 2
+    mov [rdi + 2], ax
+    mov [rdi + 4], r13d         ; window = requestor
+    mov [rdi + 8], r14d         ; property
+    mov [rdi + 12], r15d        ; type = target atom
+    mov byte [rdi + 16], 8      ; format = 8
+    mov byte [rdi + 17], 0
+    mov word [rdi + 18], 0
+    mov eax, [rbp - 104]
+    mov [rdi + 20], eax         ; data length in bytes
+    lea rdi, [rel g_x11_serv_buf + 24]
+    mov rsi, [rbp - 96]
+    mov edx, [rbp - 104]
+    call mem_copy
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rel g_x11_serv_buf]
+    mov edx, [rbp - 112]
+    call sys_write_all
+    test rax, rax
+    js .deny
+    jmp .notify_ok
+
+.deny:
+    xor r12d, r12d              ; property = None
+    jmp .send_notify
+.notify_ok:
+    mov r12d, r14d              ; property atom = requested property
+
+.send_notify:
+    lea rdi, [rbp - 88]
+    mov esi, 44
+    call mem_zero
+    lea rcx, [rbp - 88]
+    mov byte [rcx], 25          ; SendEvent
+    mov byte [rcx + 1], 0       ; propagate = False
+    mov word [rcx + 2], 11      ; 44 bytes = 11 dwords
+    mov dword [rcx + 4], r13d   ; destination = requestor
+    mov dword [rcx + 8], 0      ; event_mask = 0
+    mov byte [rcx + 12], 31     ; SelectionNotify
+    mov byte [rcx + 13], 0
+    mov word [rcx + 14], 0
+    mov edx, [rbx + 4]          ; time
+    mov [rcx + 16], edx
+    mov [rcx + 20], r13d        ; requestor
+    mov edx, [rbx + 16]         ; selection
+    mov [rcx + 24], edx
+    mov edx, [rbx + 20]         ; target
+    mov [rcx + 28], edx
+    mov [rcx + 32], r12d        ; property (or 0)
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp - 88]
+    mov edx, 44
+    call sys_write_all
+
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; x11_clipboard_set(edi=which, rsi=ptr, edx=len) -> eax=0
+; Takes ownership of CLIPBOARD (which=0) or PRIMARY (which=1).
+; ============================================================================
+x11_clipboard_set:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov ebx, edi
+    cmp dword [rel g_x11_fd], 0
+    jl .done
+    mov r12d, [rel g_atom_clipboard]
+    test ebx, ebx
+    jz .have_atom
+    mov r12d, [rel g_atom_primary]
+.have_atom:
+    test r12d, r12d
+    jz .done
+    mov rdi, rsp
+    mov esi, 16
+    call mem_zero
+    mov byte [rsp], 22          ; SetSelectionOwner
+    mov byte [rsp + 1], 0
+    mov word [rsp + 2], 4       ; 16 bytes = 4 dwords
+    mov eax, [rel g_x11_win]
+    mov [rsp + 4], eax
+    mov [rsp + 8], r12d
+    mov dword [rsp + 12], 0     ; time = CurrentTime
+    mov edi, [rel g_x11_fd]
+    mov rsi, rsp
+    mov edx, 16
+    call sys_write_all
+    test rax, rax
+    js .done
+    test ebx, ebx
+    jnz .own_prim
+    mov dword [rel g_x11_own_clip], 1
+    jmp .done
+.own_prim:
+    mov dword [rel g_x11_own_primary], 1
+.done:
+    xor eax, eax
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; x11_clipboard_get(edi=which, rsi=out, edx=cap) -> eax=len, -1 none/err, -2 self-owned
+; Synchronous ConvertSelection with <=200ms timeout (100ms per target attempt).
+; ============================================================================
+%define XCG_EVBUF       -80     ; 32 bytes
+%define XCG_POLLFD      -88     ; 8 bytes
+%define XCG_REQ         -120    ; 24 bytes
+%define XCG_HDR         -152    ; 32 bytes
+%define XCG_SCRATCH     -184    ; 32 bytes
+%define XCG_DEADLINE    -192    ; qword
+%define XCG_SELATOM     -196    ; dword
+%define XCG_TARGET      -200    ; dword
+%define XCG_RESLEN      -204    ; dword
+%define XCG_READN       -208    ; dword
+%define XCG_RET         -212    ; dword
+
+x11_clipboard_get:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 184                ; rsp aligned; locals [rbp-224..rbp-41]
+
+    mov ebx, edi                ; which
+    mov r12, rsi                ; out
+    mov r13d, edx               ; cap
+    cmp dword [rel g_x11_fd], 0
+    jl .fail
+    test r12, r12
+    jz .fail
+    test r13d, r13d
+    jle .fail
+    cmp r13d, 16384
+    jbe .cap_ok
+    mov r13d, 16384
+.cap_ok:
+    test ebx, ebx
+    jnz .which_prim
+    mov eax, [rel g_atom_clipboard]
+    mov [rbp + XCG_SELATOM], eax
+    cmp dword [rel g_x11_own_clip], 0
+    jne .self_owned
+    jmp .sel_ok
+.which_prim:
+    mov eax, [rel g_atom_primary]
+    mov [rbp + XCG_SELATOM], eax
+    cmp dword [rel g_x11_own_primary], 0
+    jne .self_owned
+.sel_ok:
+    test eax, eax
+    jz .fail
+
+    xor r14d, r14d              ; attempt = 0 (UTF8_STRING), 1 (STRING)
+.attempt_loop:
+    cmp r14d, 2
+    jae .fail
+    test r14d, r14d
+    jnz .use_string
+    mov eax, [rel g_atom_utf8]
+    test eax, eax
+    jnz .target_set
+.use_string:
+    mov eax, 31                 ; XA_STRING
+.target_set:
+    mov [rbp + XCG_TARGET], eax
+
+    call sys_now_us
+    add rax, 100000             ; 100 ms per attempt
+    mov [rbp + XCG_DEADLINE], rax
+
+    lea rdi, [rbp + XCG_REQ]
+    mov esi, 24
+    call mem_zero
+    lea rdi, [rbp + XCG_REQ]
+    mov byte [rdi], 24          ; ConvertSelection
+    mov byte [rdi + 1], 0
+    mov word [rdi + 2], 6       ; 24 bytes = 6 dwords
+    mov eax, [rel g_x11_win]
+    mov [rdi + 4], eax          ; requestor
+    mov eax, [rbp + XCG_SELATOM]
+    mov [rdi + 8], eax          ; selection
+    mov eax, [rbp + XCG_TARGET]
+    mov [rdi + 12], eax         ; target
+    mov eax, [rel g_atom_prop]
+    mov [rdi + 16], eax         ; property
+    mov dword [rdi + 20], 0     ; time = CurrentTime
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_REQ]
+    mov edx, 24
+    call sys_write_all
+    test rax, rax
+    js .fail
+
+.wait_loop:
+    call sys_now_us
+    cmp rax, [rbp + XCG_DEADLINE]
+    jae .attempt_next
+    mov eax, [rel g_x11_fd]
+    mov [rbp + XCG_POLLFD], eax
+    mov word [rbp + XCG_POLLFD + 4], POLLIN
+    mov word [rbp + XCG_POLLFD + 6], 0
+    lea rdi, [rbp + XCG_POLLFD]
+    mov esi, 1
+    mov edx, 10
+    call sys_poll
+    cmp rax, -EINTR
+    je .wait_loop
+    test rax, rax
+    js .fail
+    jz .wait_loop
+    movzx eax, word [rbp + XCG_POLLFD + 6]
+    test eax, POLLIN
+    jz .wait_loop
+
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_EVBUF]
+    mov edx, 32
+    call sys_read_full
+    cmp rax, 32
+    jne .fail
+    movzx eax, byte [rbp + XCG_EVBUF]
+    and eax, 0x7F
+    cmp eax, 31                 ; SelectionNotify
+    je .got_notify
+    cmp eax, 30                 ; SelectionRequest (another client asks us)
+    je .serve_req
+    cmp eax, 29                 ; SelectionClear
+    je .clear_ev
+    cmp eax, 1                  ; unexpected reply -> drain
+    je .drain_reply
+    jmp .wait_loop
+
+.serve_req:
+    lea rdi, [rbp + XCG_EVBUF]
+    call x11_serve_selection_request
+    jmp .wait_loop
+
+.clear_ev:
+    lea rdi, [rbp + XCG_EVBUF]
+    call x11_handle_selection_clear
+    jmp .wait_loop
+
+.drain_reply:
+    mov r15d, [rbp + XCG_EVBUF + 4]
+    shl r15, 2
+.drain_loop:
+    test r15, r15
+    jz .wait_loop
+    mov edx, r15d
+    cmp edx, 32
+    jbe .dr_sz
+    mov edx, 32
+.dr_sz:
+    mov [rbp + XCG_READN], edx
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_SCRATCH]
+    call sys_read_full
+    test rax, rax
+    jle .fail
+    sub r15, rax
+    jmp .drain_loop
+
+.got_notify:
+    mov eax, [rbp + XCG_EVBUF + 20] ; property atom
+    test eax, eax
+    jz .attempt_next
+    cmp eax, [rel g_atom_prop]
+    jne .wait_loop
+    jmp .read_property
+
+.attempt_next:
+    inc r14d
+    jmp .attempt_loop
+
+.self_owned:
+    mov eax, -2
+    jmp .out
+.fail:
+    mov eax, -1
+    jmp .out
+
+.read_property:
+    ; GetProperty(delete=1, window, property, AnyPropertyType, offset=0, length=cap/4)
+    lea rdi, [rbp + XCG_REQ]
+    mov esi, 24
+    call mem_zero
+    lea rdi, [rbp + XCG_REQ]
+    mov byte [rdi], 20          ; GetProperty
+    mov byte [rdi + 1], 1       ; delete = True
+    mov word [rdi + 2], 6
+    mov eax, [rel g_x11_win]
+    mov [rdi + 4], eax
+    mov eax, [rel g_atom_prop]
+    mov [rdi + 8], eax
+    mov dword [rdi + 12], 0     ; AnyPropertyType
+    mov dword [rdi + 16], 0     ; long_offset
+    mov eax, r13d
+    shr eax, 2
+    test eax, eax
+    jnz .ll_ok
+    mov eax, 1
+.ll_ok:
+    mov [rdi + 20], eax
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_REQ]
+    mov edx, 24
+    call sys_write_all
+    test rax, rax
+    js .fail
+
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_HDR]
+    mov edx, 32
+    call sys_read_full
+    cmp rax, 32
+    jne .fail
+    cmp byte [rbp + XCG_HDR], 1
+    jne .fail
+
+    ; Determine total extra bytes of the property reply
+    mov r15d, [rbp + XCG_HDR + 4]
+    shl r15, 2                  ; extra_bytes (padded)
+    ; Default: invalid/deny
+    mov dword [rbp + XCG_RET], -1
+    mov dword [rbp + XCG_RESLEN], 0
+    mov dword [rbp + XCG_READN], 0
+
+    ; Validate property type is a text type
+    mov eax, [rbp + XCG_HDR + 8] ; actual type atom
+    test eax, eax
+    jz .drain_extra
+    cmp eax, [rel g_atom_utf8]
+    je .type_ok
+    cmp eax, 31
+    je .type_ok
+    cmp eax, [rel g_atom_text]
+    je .type_ok
+    cmp eax, [rel g_atom_tplain]
+    je .type_ok
+    cmp eax, [rel g_atom_tplain_u8]
+    je .type_ok
+    jmp .drain_extra
+.type_ok:
+    movzx eax, byte [rbp + XCG_HDR + 1] ; format
+    mov ecx, [rbp + XCG_HDR + 16]       ; value_len in format units
+    cmp eax, 8
+    je .fmt_ok
+    cmp eax, 32
+    jne .drain_extra
+    shl ecx, 2
+.fmt_ok:
+    test ecx, ecx
+    jle .drain_extra
+    cmp ecx, r13d
+    jbe .c1
+    mov ecx, r13d
+.c1:
+    cmp ecx, r15d
+    jbe .c2
+    mov ecx, r15d
+.c2:
+    mov [rbp + XCG_RESLEN], ecx
+    mov [rbp + XCG_RET], ecx
+
+    ; Read min(extra, cap) bytes directly into caller buffer
+    mov eax, r15d
+    cmp eax, r13d
+    jbe .rn_ok
+    mov eax, r13d
+.rn_ok:
+    mov [rbp + XCG_READN], eax
+    test eax, eax
+    jz .no_read
+    mov edi, [rel g_x11_fd]
+    mov rsi, r12
+    mov edx, eax
+    call sys_read_full
+    mov ecx, [rbp + XCG_READN]
+    cmp rax, rcx
+    jne .fail
+.no_read:
+.drain_extra:
+    mov r14d, r15d
+    sub r14d, [rbp + XCG_READN]
+.extra_loop:
+    test r14d, r14d
+    jle .ret_from_prop
+    mov edx, r14d
+    cmp edx, 32
+    jbe .ex_sz
+    mov edx, 32
+.ex_sz:
+    mov [rbp + XCG_SCRATCH + 0], edx
+    mov edi, [rel g_x11_fd]
+    lea rsi, [rbp + XCG_SCRATCH]
+    call sys_read_full
+    test rax, rax
+    jle .fail
+    sub r14d, eax
+    jmp .extra_loop
+.ret_from_prop:
+    mov eax, [rbp + XCG_RET]
+    jmp .out
+
+.out:
+    add rsp, 184
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
 ; x11_poll_event(rdi=x11_ptr, rsi=extra_fd, rdx=timeout_ms, rcx=out_ev_ptr) -> rax
 ; Returns: 1 = X11 event in out_ev_ptr, 2 = extra_fd readable, 0 = timeout, -1 = err/close
 ; ============================================================================
@@ -997,12 +1632,20 @@ x11_poll_event:
     je .ev_configure
     cmp eax, 4                  ; ButtonPress
     je .ev_button
+    cmp eax, 5                  ; ButtonRelease
+    je .ev_button_release
     cmp eax, 6                  ; MotionNotify
     je .ev_motion
     cmp eax, 2                  ; KeyPress
     je .ev_keypress
     cmp eax, 33                 ; ClientMessage
     je .ev_client_msg
+    cmp eax, 30                 ; SelectionRequest
+    je .ev_sel_request
+    cmp eax, 29                 ; SelectionClear
+    je .ev_sel_clear
+    cmp eax, 31                 ; SelectionNotify (async stray)
+    je .ev_ignore
 
     ; Ignored X11 event: poll again with timeout=0 to check queued events
     xor r13d, r13d
@@ -1043,6 +1686,29 @@ x11_poll_event:
     mov [r14 + EV_Y], eax
     mov eax, 1
     jmp .done
+
+.ev_button_release:
+    mov dword [r14 + EV_TYPE], EV_MOUSE_UP
+    movzx eax, byte [rsp + 16 + 1]  ; button
+    mov [r14 + EV_BUTTON], eax
+    movsx eax, word [rsp + 16 + 24] ; event_x
+    mov [r14 + EV_X], eax
+    movsx eax, word [rsp + 16 + 26] ; event_y
+    mov [r14 + EV_Y], eax
+    mov eax, 1
+    jmp .done
+
+.ev_sel_request:
+    lea rdi, [rsp + 16]
+    call x11_serve_selection_request
+    xor r13d, r13d
+    jmp .poll_again
+
+.ev_sel_clear:
+    lea rdi, [rsp + 16]
+    call x11_handle_selection_clear
+    xor r13d, r13d
+    jmp .poll_again
 
 .ev_motion:
     mov dword [r14 + EV_TYPE], EV_MOUSE_MOVE
@@ -1169,6 +1835,8 @@ x11_poll_event:
     je .k_end
     cmp eax, 0xFFFF
     je .k_del
+    cmp eax, 0xFF63
+    je .k_insert
     cmp eax, 0xFFC9
     je .k_f12
     jmp .ev_ignore
@@ -1198,6 +1866,8 @@ x11_poll_event:
 .k_end:   mov eax, UIKEY_END
           jmp .ks_emit
 .k_del:   mov eax, UIKEY_DELETE
+          jmp .ks_emit
+.k_insert: mov eax, UIKEY_INSERT
           jmp .ks_emit
 .k_f12:   mov eax, UIKEY_F12
 

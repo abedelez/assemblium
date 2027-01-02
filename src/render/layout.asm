@@ -98,6 +98,21 @@ g_flt_right_end_y:  resd 1
 g_paint_page_bg:    resd 1
 g_tbl_col_cnt:      resd 1
 g_tbl_col_spec:     resd 12     ; CE_WIDTH of visible <th>/<td> in table's first row (0=auto, >0=px, <0=-pct*100)
+; Shared single-line field renderer parameters
+g_fld_buf:          resq 1
+g_fld_geom:         resq 1
+g_fld_len:          resd 1
+g_fld_cur:          resd 1
+g_fld_anc:          resd 1
+g_fld_tx:           resd 1
+g_fld_ty:           resd 1
+g_fld_avail:        resd 1
+g_fld_active:       resd 1
+g_fld_fg:           resd 1
+g_fld_selbg:        resd 1
+g_fld_caret:        resd 1
+g_fld_flags:        resd 1
+g_fld_caret_h:      resd 1
 
 ; ============================================================================
 ; Color Palette (0xAARRGGBB)
@@ -265,6 +280,7 @@ ol_prefixes:
 section .text
 
 global layout_init, layout_free, layout_build, layout_paint, layout_hit_test
+global layout_item_geom, layout_draw_devtools_field
 
 ; ============================================================================
 ; layout_init(rdi=layout_ptr) -> rax (0 ok, -1 err)
@@ -3689,9 +3705,9 @@ lay_layout_flex:
     mov r14d, [r8 + r12 * 4]    ; key_node
     lea r9, [rbp - 2048]
     mov r15d, [r9 + r12 * 4]    ; key_ord
-    lea r13d, [r12d - 1]        ; j = i - 1
+    lea r13, [r12 - 1]          ; j = i - 1 (signed 64-bit for scaled addressing)
 .sort_inner:
-    test r13d, r13d
+    test r13, r13
     js .sort_put
     cmp [r9 + r13 * 4], r15d
     jle .sort_put
@@ -3699,7 +3715,7 @@ lay_layout_flex:
     mov [r8 + r13 * 4 + 4], eax
     mov eax, [r9 + r13 * 4]
     mov [r9 + r13 * 4 + 4], eax
-    dec r13d
+    dec r13
     jmp .sort_inner
 .sort_put:
     mov [r8 + r13 * 4 + 4], r14d
@@ -15429,161 +15445,122 @@ layout_paint:
     call fb_fill_rounded_rect_r
     add rsp, 16
 
-    ; Measure and draw input text (or placeholder)
+    ; Measure and draw input text (or placeholder) via shared field model
     mov rcx, [rsp + 8]
-    mov edx, [rsp]
-    mov r10d, [rcx + LITEM_W]
-    sub r10d, 20                ; avail_px
-    cmp r10d, 16
+    mov eax, [rcx + LITEM_W]
+    sub eax, 20                 ; avail_px
+    cmp eax, 16
     jge .it_m_ok
-    mov r10d, 16
+    mov eax, 16
 .it_m_ok:
+    mov [rel g_fld_avail], eax
+    mov eax, [rcx + LITEM_X]
+    add eax, 10
+    mov [rel g_fld_tx], eax
+    mov eax, [rcx + LITEM_H]
+    cmp eax, 50
+    jge .inp_y_top
+    sub eax, 16
+    sar eax, 1
+    cmp eax, 3
+    jge .inp_y_ok
+    mov eax, 3
+    jmp .inp_y_ok
+.inp_y_top:
+    mov eax, 8
+.inp_y_ok:
+    add eax, [rsp]
+    mov [rel g_fld_ty], eax
+    mov eax, [rcx + LITEM_FG]
+    test eax, eax
+    jnz .inp_fg_ok
+    mov eax, COL_TEXT_DEFAULT
+.inp_fg_ok:
+    mov [rel g_fld_fg], eax
+    mov dword [rel g_fld_selbg], 0xFFB3D7FF
+    mov dword [rel g_fld_caret], COL_INPUT_FOCUS
+    mov dword [rel g_fld_flags], 0
+    mov dword [rel g_fld_caret_h], 18
+    mov dword [rel g_fld_active], 0
+    mov qword [rel g_fld_geom], 0
+    mov dword [rel g_fld_cur], 0
+    mov dword [rel g_fld_anc], 0
+    mov qword [rel g_fld_buf], 0
+    mov dword [rel g_fld_len], 0
     ; Check live NODE_INPUT_BUF on DomNode
     mov eax, [rcx + LITEM_NODE_IDX]
     test eax, eax
-    js .inp_try_ph
+    js .inp_placeholder
     cmp eax, [rbx + BS_DOC + DOC_NODE_COUNT]
-    jge .inp_try_ph
-    mov r11, [rbx + BS_DOC + DOC_NODES_PTR]
-    test r11, r11
-    jz .inp_try_ph
+    jge .inp_placeholder
+    mov r10, [rbx + BS_DOC + DOC_NODES_PTR]
+    test r10, r10
+    jz .inp_placeholder
     shl rax, 7
-    mov rsi, [r11 + rax + NODE_INPUT_BUF]
-    mov r8d, [r11 + rax + NODE_INPUT_LEN]
+    mov rsi, [r10 + rax + NODE_INPUT_BUF]
+    mov r8d, [r10 + rax + NODE_INPUT_LEN]
     test rsi, rsi
-    jz .inp_try_ph
+    jz .inp_placeholder
     test r8d, r8d
-    jg .inp_clip_txt
+    jle .inp_placeholder
+    mov [rel g_fld_buf], rsi
+    mov [rel g_fld_len], r8d
+    mov edx, [rcx + LITEM_NODE_IDX]
+    cmp edx, [rbx + BS_FOCUSED_NODE]
+    jne .inp_call_field
+    mov dword [rel g_fld_active], 1
+    lea rax, [rbx + BS_INP_TEXT_X]
+    mov [rel g_fld_geom], rax
+    mov edx, [rbx + BS_INPUT_CURSOR]
+    mov [rel g_fld_cur], edx
+    mov edx, [rbx + BS_INPUT_ANCHOR]
+    mov [rel g_fld_anc], edx
+    jmp .inp_call_field
 
-.inp_try_ph:
+.inp_placeholder:
     mov rsi, [rcx + LITEM_PTR]
     mov r8d, [rcx + LITEM_LEN]
-    xor r11d, r11d              ; cursor_px = 0 (placeholder)
+    mov [rel g_fld_buf], rsi
     test rsi, rsi
-    jz .inp_cursor
+    jz .inp_ph_caret
     test r8d, r8d
-    jle .inp_cursor
-    push rsi
-    sub rsp, 8
+    jle .inp_ph_caret
     mov rdi, rsi
     mov esi, r8d
     xor edx, edx
-    mov ecx, r10d
+    mov ecx, [rel g_fld_avail]
     call lay_fit_text_len
-    add rsp, 8
-    pop rsi
     test eax, eax
-    jle .inp_cursor
-    mov rcx, [rsp + 8]
-    mov edx, [rsp]
+    jle .inp_ph_caret
+    mov [rel g_fld_len], eax
+    mov dword [rel g_fld_fg], COL_TEXT_MUTED
+    mov dword [rel g_fld_active], 0
+    mov qword [rel g_fld_geom], 0
     mov rdi, r12
-    mov r8d, eax
-    mov eax, [rcx + LITEM_H]
-    cmp eax, 50
-    jge .inp_ph_top
-    sub eax, 16
-    sar eax, 1
-    cmp eax, 3
-    jge .inp_ph_y
-    mov eax, 3
-    jmp .inp_ph_y
-.inp_ph_top:
-    mov eax, 8
-.inp_ph_y:
-    add edx, eax
-    mov eax, [rcx + LITEM_X]
-    add eax, 10
-    mov rcx, rsi
-    mov esi, eax
-    mov r9d, COL_TEXT_MUTED
-    sub rsp, 16
-    mov qword [rsp], 0
-    call fb_draw_text
-    add rsp, 16
-    xor r11d, r11d
-    jmp .inp_cursor
-
-.inp_clip_txt:
-    ; Tail-scroll input text proportionally so end is always visible
-    push rsi
-    sub rsp, 8
-    mov rdi, rsi
-    mov esi, r8d
-    xor edx, edx
-    mov ecx, r10d
-    lea r8, [rbp - 84]
-    call lay_tail_fit_text
-    add rsp, 8
-    pop rsi
-    mov r8d, eax                ; vis_len
-    mov eax, [rbp - 84]
-    add rsi, rax                ; vis_ptr
-    test r8d, r8d
-    jle .inp_zero_cur
-
-    ; Measure visible text width for exact cursor x
-    push rsi
-    push r8
-    mov rdi, rsi
-    mov esi, r8d
-    xor edx, edx
-    call fb_measure_text
-    mov r11d, eax               ; cursor_px
-    pop r8
-    pop rsi
-
-    push r11
-    sub rsp, 8
-    mov rcx, [rsp + 8 + 16]
-    mov edx, [rsp + 16]
-    mov eax, [rcx + LITEM_H]
-    cmp eax, 50
-    jge .inp_tx_top
-    sub eax, 16
-    sar eax, 1
-    cmp eax, 3
-    jge .inp_tx_y
-    mov eax, 3
-    jmp .inp_tx_y
-.inp_tx_top:
-    mov eax, 8
-.inp_tx_y:
-    add edx, eax
-    mov r9d, [rcx + LITEM_FG]
-    test r9d, r9d
-    jnz .inp_fg_ok
-    mov r9d, COL_TEXT_DEFAULT
-.inp_fg_ok:
-    mov rdi, r12
-    mov eax, [rcx + LITEM_X]
-    add eax, 10
-    mov rcx, rsi
-    mov esi, eax
-    sub rsp, 16
-    mov qword [rsp], 0
-    call fb_draw_text
-    add rsp, 16
-    add rsp, 8
-    pop r11
-    jmp .inp_cursor
-.inp_zero_cur:
-    xor r11d, r11d
-
-.inp_cursor:
+    mov rsi, rbx
+    call lay_draw_field_text
+.inp_ph_caret:
     mov rcx, [rsp + 8]
-    mov edx, [rsp]
     mov eax, [rcx + LITEM_NODE_IDX]
     cmp eax, [rbx + BS_FOCUSED_NODE]
     jne .inp_pop
+    mov dword [rel g_fld_len], 0
+    mov dword [rel g_fld_cur], 0
+    mov dword [rel g_fld_anc], 0
+    mov dword [rel g_fld_active], 1
+    lea rax, [rbx + BS_INP_TEXT_X]
+    mov [rel g_fld_geom], rax
     mov rdi, r12
-    mov esi, [rcx + LITEM_X]
-    add esi, 10
-    add esi, r11d
-    add edx, 8
-    mov ecx, 2
-    mov r8d, 18
-    mov r9d, COL_INPUT_FOCUS
-    call fb_fill_rect
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
+    jmp .inp_pop
+
+.inp_call_field:
+    mov rdi, r12
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
 .inp_pop:
     add rsp, 16
     jmp .next_item
@@ -15888,42 +15865,36 @@ layout_paint:
     call fb_draw_text
     add rsp, 16
 
-    ; Draw query string (tail-fitted to 180px) + blue caret
-    xor r15d, r15d              ; query_w = 0
-    mov eax, [rbx + BS_FIND_LEN]
-    test eax, eax
-    jle .find_caret
-    lea rdi, [rbx + BS_FIND_BUF]
-    mov esi, eax
-    xor edx, edx
-    mov ecx, 180
-    lea r8, [rbp - 84]
-    call lay_tail_fit_text
-    test eax, eax
-    jle .find_caret
-    mov r8d, eax                ; vis_len
+    ; Draw query field (selection, caret, horizontal scrolling)
     lea rcx, [rbx + BS_FIND_BUF]
-    mov eax, [rbp - 84]
-    add rcx, rax
+    mov [rel g_fld_buf], rcx
+    mov ecx, [rbx + BS_FIND_LEN]
+    test ecx, ecx
+    jns .f_len_ok
+    xor ecx, ecx
+.f_len_ok:
+    mov [rel g_fld_len], ecx
+    mov ecx, [rbx + BS_FIND_CURSOR]
+    mov [rel g_fld_cur], ecx
+    mov ecx, [rbx + BS_FIND_ANCHOR]
+    mov [rel g_fld_anc], ecx
+    lea eax, [r13d + 54]
+    mov [rel g_fld_tx], eax
+    lea eax, [r14d + 9]
+    mov [rel g_fld_ty], eax
+    mov dword [rel g_fld_avail], 180
+    mov dword [rel g_fld_active], 1
+    mov dword [rel g_fld_fg], COL_CHROME_TEXT
+    mov dword [rel g_fld_selbg], 0xFF2F6FEB
+    mov dword [rel g_fld_caret], COL_CHROME_ACCENT
+    mov dword [rel g_fld_flags], 0
+    mov dword [rel g_fld_caret_h], 18
+    lea rax, [rbx + BS_FIND_TEXT_X]
+    mov [rel g_fld_geom], rax
     mov rdi, r12
-    lea esi, [r13d + 54]
-    lea edx, [r14d + 9]
-    mov r9d, COL_CHROME_TEXT
-    sub rsp, 16
-    mov qword [rsp], 0
-    call fb_draw_text
-    add rsp, 16
-    mov r15d, eax               ; exact drawn width
-
-.find_caret:
-    mov rdi, r12
-    lea esi, [r13d + 55]
-    add esi, r15d
-    lea edx, [r14d + 8]
-    mov ecx, 2
-    mov r8d, 18
-    mov r9d, COL_CHROME_ACCENT
-    call fb_fill_rect
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
 
 .after_find_bar:
     ; ------------------------------------------------------------------------
@@ -16414,70 +16385,39 @@ layout_paint:
     jge .uav_ok
     mov eax, 16
 .uav_ok:
-    mov ecx, eax                ; avail_px
-    xor r15d, r15d              ; cursor_px = 0
-    mov eax, [rbx + BS_URL_LEN]
-    test eax, eax
-    jle .url_cursor
-
-    cmp dword [rbx + BS_URL_FOCUSED], 0
-    je .url_fit_left
-
-    ; Focused: tail-scroll URL proportionally
-    lea rdi, [rbx + BS_URL_BUF]
-    mov esi, eax
-    xor edx, edx
-    lea r8, [rbp - 84]
-    call lay_tail_fit_text
-    mov r8d, eax                ; vis_len
-    lea rsi, [rbx + BS_URL_BUF]
-    mov eax, [rbp - 84]
-    add rsi, rax
-    jmp .url_draw
-
-.url_fit_left:
-    lea rdi, [rbx + BS_URL_BUF]
-    mov esi, eax
-    xor edx, edx
-    call lay_fit_text_len
-    mov r8d, eax
-    lea rsi, [rbx + BS_URL_BUF]
-
-.url_draw:
-    test r8d, r8d
-    jle .url_cursor
-    push rsi
-    push r8
-    mov rdi, rsi
-    mov esi, r8d
-    xor edx, edx
-    call fb_measure_text
-    mov r15d, eax               ; cursor_px
-    pop r8
-    pop rsi
-
+    lea rcx, [rbx + BS_URL_BUF]
+    mov [rel g_fld_buf], rcx
+    mov ecx, [rbx + BS_URL_LEN]
+    test ecx, ecx
+    jns .u_len_ok
+    xor ecx, ecx
+.u_len_ok:
+    mov [rel g_fld_len], ecx
+    mov ecx, [rbx + BS_URL_CURSOR]
+    mov [rel g_fld_cur], ecx
+    mov ecx, [rbx + BS_URL_ANCHOR]
+    mov [rel g_fld_anc], ecx
+    mov [rel g_fld_tx], r14d
+    mov dword [rel g_fld_ty], 44
+    mov [rel g_fld_avail], eax
+    mov ecx, [rbx + BS_URL_FOCUSED]
+    mov [rel g_fld_active], ecx
+    test ecx, ecx
+    jnz .u_act_ok
+    mov dword [rel g_fld_cur], 0
+    mov dword [rel g_fld_anc], 0
+.u_act_ok:
+    mov dword [rel g_fld_fg], COL_CHROME_TEXT
+    mov dword [rel g_fld_selbg], 0xFF2F6FEB
+    mov dword [rel g_fld_caret], COL_CHROME_ACCENT
+    mov dword [rel g_fld_flags], 0
+    mov dword [rel g_fld_caret_h], 18
+    lea rax, [rbx + BS_URL_TEXT_X]
+    mov [rel g_fld_geom], rax
     mov rdi, r12
-    mov rcx, rsi
-    mov esi, r14d
-    mov edx, 44
-    mov r9d, COL_CHROME_TEXT
-    sub rsp, 16
-    mov qword [rsp], 0
-    call fb_draw_text
-    add rsp, 16
-
-.url_cursor:
-    cmp dword [rbx + BS_URL_FOCUSED], 0
-    je .f12_btn
-    mov rdi, r12
-    mov esi, r14d
-    add esi, r15d
-    inc esi
-    mov edx, 43
-    mov ecx, 2
-    mov r8d, 18
-    mov r9d, COL_CHROME_ACCENT
-    call fb_fill_rect
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
 
     ; [MV3: N] Active Manifest V3 Extension Shield Badge (left of F12 button when BS_EXT_LOADED > 0)
 .f12_btn:
@@ -17462,6 +17402,432 @@ lay_collect_slot:
     pop r13
     pop r12
     pop rbp
+    ret
+
+; ============================================================================
+; lay_draw_field_text(rdi=fb, rsi=state)
+; Renders a single-line editable field using g_fld_* parameters:
+; horizontal scrolling to keep caret visible, selection background, text
+; clipped to the field box, and the caret. Updates stored geometry if
+; g_fld_geom points to a TX/TY/SCROLL/AVAIL block in BrowserState.
+; Preserves rbx, rbp, r12-r15 (SysV).
+; ============================================================================
+lay_draw_field_text:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+
+    mov rbx, rdi                ; fb
+    mov r12, rsi                ; state
+    mov r13, [rel g_fld_buf]
+    mov r14d, [rel g_fld_len]
+    test r14d, r14d
+    jns .len_ok
+    xor r14d, r14d
+.len_ok:
+    mov r15d, [rel g_fld_cur]
+    test r15d, r15d
+    jns .cur_lo
+    xor r15d, r15d
+.cur_lo:
+    cmp r15d, r14d
+    jle .cur_ok
+    mov r15d, r14d
+.cur_ok:
+    mov eax, [rel g_fld_anc]
+    test eax, eax
+    jns .anc_lo
+    xor eax, eax
+.anc_lo:
+    cmp eax, r14d
+    jle .anc_ok
+    mov eax, r14d
+.anc_ok:
+    mov [rsp + 48], eax         ; clamped anchor
+    mov [rsp + 52], r15d        ; clamped cursor
+    cmp dword [rel g_fld_active], 0
+    jne .sel_keep
+    mov [rsp + 48], r15d        ; inactive: no selection highlight
+.sel_keep:
+
+    ; Measure total and caret-prefix widths
+    mov rdi, r13
+    mov esi, r14d
+    mov edx, [rel g_fld_flags]
+    call fb_measure_text
+    mov [rsp + 0], eax          ; total_w
+    mov rdi, r13
+    mov esi, [rsp + 52]
+    mov edx, [rel g_fld_flags]
+    call fb_measure_text
+    mov [rsp + 4], eax          ; cur_w
+
+    ; Horizontal scroll: preserve previous, keep caret visible
+    mov dword [rsp + 8], 0
+    cmp dword [rel g_fld_active], 0
+    je .scroll_zero
+    mov rax, [rel g_fld_geom]
+    xor edx, edx
+    test rax, rax
+    jz .prev_ok
+    mov edx, [rax + 8]
+.prev_ok:
+    test edx, edx
+    jns .prev_nn
+    xor edx, edx
+.prev_nn:
+    mov r8d, [rsp + 0]          ; total_w
+    mov r9d, [rel g_fld_avail]
+    cmp r9d, 4
+    jge .av_ok
+    mov r9d, 4
+.av_ok:
+    cmp r8d, r9d
+    jle .scroll_zero
+    mov r10d, [rsp + 4]         ; cur_w
+    cmp r10d, edx
+    jge .no_left
+    mov edx, r10d
+.no_left:
+    mov eax, edx
+    add eax, r9d
+    sub eax, 2
+    cmp r10d, eax
+    jle .no_right
+    mov edx, r10d
+    sub edx, r9d
+    add edx, 2
+.no_right:
+    test edx, edx
+    jns .sc_ok
+    xor edx, edx
+.sc_ok:
+    cmp edx, r8d
+    jle .sc_store
+    mov edx, r8d
+.sc_store:
+    mov [rsp + 8], edx
+    jmp .scroll_done
+.scroll_zero:
+    mov dword [rsp + 8], 0
+.scroll_done:
+    ; Store geometry if requested: [0]=tx [4]=ty [8]=scroll [12]=avail
+    mov rax, [rel g_fld_geom]
+    test rax, rax
+    jz .geom_done
+    mov edx, [rel g_fld_tx]
+    mov [rax + 0], edx
+    mov edx, [rel g_fld_ty]
+    mov [rax + 4], edx
+    mov edx, [rsp + 8]
+    mov [rax + 8], edx
+    mov edx, [rel g_fld_avail]
+    mov [rax + 12], edx
+.geom_done:
+
+    ; Clip drawing to the field text box
+    mov rdi, rbx
+    mov esi, [rel g_fld_tx]
+    mov edx, [rel g_fld_ty]
+    sub edx, 3
+    mov ecx, [rel g_fld_avail]
+    cmp ecx, 4
+    jge .clip_ok
+    mov ecx, 4
+.clip_ok:
+    mov r8d, 22
+    call fb_set_clip
+
+    ; Selection highlight (drawn before text)
+    mov eax, [rsp + 52]
+    cmp eax, [rsp + 48]
+    je .no_selection
+    mov ecx, eax
+    mov edx, [rsp + 48]
+    cmp ecx, edx
+    jle .sel_ord
+    xchg ecx, edx
+.sel_ord:
+    mov [rsp + 12], ecx         ; start byte
+    mov [rsp + 16], edx         ; end byte
+    mov rdi, r13
+    mov esi, ecx
+    mov edx, [rel g_fld_flags]
+    call fb_measure_text
+    mov r15d, eax               ; w_start
+    mov rdi, r13
+    mov esi, [rsp + 16]
+    mov edx, [rel g_fld_flags]
+    call fb_measure_text
+    ; x1 = tx + w_start - scroll ; x2 = tx + w_end - scroll
+    mov ecx, [rel g_fld_tx]
+    add ecx, r15d
+    sub ecx, [rsp + 8]
+    mov edx, [rel g_fld_tx]
+    add edx, eax
+    sub edx, [rsp + 8]
+    mov r8d, [rel g_fld_tx]
+    mov r9d, r8d
+    add r9d, [rel g_fld_avail]
+    cmp ecx, r8d
+    jge .sx1_ok
+    mov ecx, r8d
+.sx1_ok:
+    cmp edx, r9d
+    jle .sx2_ok
+    mov edx, r9d
+.sx2_ok:
+    cmp edx, ecx
+    jle .no_selection
+    mov rdi, rbx
+    mov esi, ecx
+    mov eax, edx
+    sub eax, ecx
+    mov ecx, eax                ; width
+    mov edx, [rel g_fld_ty]
+    sub edx, 2
+    mov r8d, 18
+    mov r9d, [rel g_fld_selbg]
+    call fb_fill_rect
+.no_selection:
+
+    ; Draw text (clipped; shifted left by scroll)
+    test r14d, r14d
+    jle .draw_caret
+    mov rdi, rbx
+    mov esi, [rel g_fld_tx]
+    sub esi, [rsp + 8]
+    mov edx, [rel g_fld_ty]
+    mov rcx, r13
+    mov r8d, r14d
+    mov r9d, [rel g_fld_fg]
+    sub rsp, 16
+    mov eax, [rel g_fld_flags]
+    mov [rsp], eax
+    call fb_draw_text
+    add rsp, 16
+
+.draw_caret:
+    cmp dword [rel g_fld_active], 0
+    je .clear_clip
+    mov esi, [rel g_fld_tx]
+    add esi, [rsp + 4]          ; + cur_w
+    sub esi, [rsp + 8]          ; - scroll
+    mov eax, [rel g_fld_tx]
+    cmp esi, eax
+    jge .cx1_ok
+    mov esi, eax
+.cx1_ok:
+    mov eax, [rel g_fld_tx]
+    add eax, [rel g_fld_avail]
+    sub eax, 2
+    cmp esi, eax
+    jle .cx2_ok
+    mov esi, eax
+.cx2_ok:
+    mov rdi, rbx
+    mov edx, [rel g_fld_ty]
+    sub edx, 1
+    mov ecx, 2
+    mov r8d, [rel g_fld_caret_h]
+    cmp r8d, 4
+    jge .ch_ok
+    mov r8d, 18
+.ch_ok:
+    mov r9d, [rel g_fld_caret]
+    call fb_fill_rect
+
+.clear_clip:
+    mov rdi, rbx
+    call fb_clear_clip
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; layout_draw_devtools_field(rdi=state, esi=field)
+; Renders the DevTools Console prompt (field=TE_FIELD_CONSOLE) or CSS editor
+; (field=TE_FIELD_STYLE) using the shared single-line field renderer.
+; ============================================================================
+layout_draw_devtools_field:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, esi
+    lea r13, [rbx + BS_FB]
+
+    mov eax, [r13 + FB_HEIGHT]
+    sub eax, CHROME_BOT_H + DEVTOOLS_H
+    cmp eax, CHROME_HEADER_H
+    jge .dt_y0_ok
+    mov eax, CHROME_HEADER_H
+.dt_y0_ok:
+    mov r10d, eax               ; y0
+
+    cmp r12d, TE_FIELD_STYLE
+    je .dt_style
+
+    ; Console prompt field
+    lea rax, [rbx + BS_CONSOLE_IN]
+    mov [rel g_fld_buf], rax
+    mov eax, [rbx + BS_CONSOLE_IN_LEN]
+    test eax, eax
+    jns .dt_cl_ok
+    xor eax, eax
+.dt_cl_ok:
+    mov [rel g_fld_len], eax
+    mov eax, [rbx + BS_CONSOLE_CURSOR]
+    mov [rel g_fld_cur], eax
+    mov eax, [rbx + BS_CONSOLE_ANCHOR]
+    mov [rel g_fld_anc], eax
+    mov dword [rel g_fld_tx], 28
+    lea eax, [r10d + DEVTOOLS_H - 32 + 8]
+    mov [rel g_fld_ty], eax
+    mov eax, [r13 + FB_WIDTH]
+    sub eax, 44
+    cmp eax, 16
+    jge .dt_ca_ok
+    mov eax, 16
+.dt_ca_ok:
+    mov [rel g_fld_avail], eax
+    mov eax, [rbx + BS_CONSOLE_FOCUSED]
+    test eax, eax
+    jz .dt_c_act0
+    cmp dword [rbx + BS_DEVTOOLS_OPEN], 0
+    je .dt_c_act0
+    cmp dword [rbx + BS_DEVTOOLS_TAB], DTAB_CONSOLE
+    jne .dt_c_act0
+    mov eax, 1
+.dt_c_act0:
+    mov [rel g_fld_active], eax
+    mov dword [rel g_fld_fg], 0xFFE6EDF3
+    mov dword [rel g_fld_selbg], 0xFF2F6FEB
+    mov dword [rel g_fld_caret], 0xFF58A6FF
+    mov dword [rel g_fld_flags], LFLAG_MONO
+    mov dword [rel g_fld_caret_h], 18
+    lea rax, [rbx + BS_CONSOLE_TEXT_X]
+    mov [rel g_fld_geom], rax
+    mov rdi, r13
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
+    jmp .dt_ret
+
+.dt_style:
+    ; CSS editor box inside Styles pane: split_x = max(260, FB_WIDTH*3/5)
+    mov eax, [r13 + FB_WIDTH]
+    imul eax, 3
+    xor edx, edx
+    mov ecx, 5
+    div ecx
+    cmp eax, 260
+    jge .dt_sx_ok
+    mov eax, 260
+.dt_sx_ok:
+    mov ecx, eax                ; split_x
+    mov r8d, [r13 + FB_WIDTH]
+    sub r8d, ecx
+    sub r8d, 20                 ; box_w
+    cmp r8d, 40
+    jl .dt_ret
+    lea r9d, [ecx + 26]         ; text x = split_x + 10 + 16
+    mov [rel g_fld_tx], r9d
+    lea r9d, [r10d + DEVTOOLS_H - 32]
+    mov [rel g_fld_ty], r9d
+    sub r8d, 16                 ; avail px
+    cmp r8d, 16
+    jge .dt_sa_ok
+    mov r8d, 16
+.dt_sa_ok:
+    mov [rel g_fld_avail], r8d
+    lea rax, [rbx + BS_STYLE_EDIT_BUF]
+    mov [rel g_fld_buf], rax
+    mov eax, [rbx + BS_STYLE_EDIT_LEN]
+    test eax, eax
+    jns .dt_sl_ok
+    xor eax, eax
+.dt_sl_ok:
+    mov [rel g_fld_len], eax
+    mov eax, [rbx + BS_STYLE_CURSOR]
+    mov [rel g_fld_cur], eax
+    mov eax, [rbx + BS_STYLE_ANCHOR]
+    mov [rel g_fld_anc], eax
+    mov eax, [rbx + BS_STYLE_EDIT_FOCUSED]
+    test eax, eax
+    jz .dt_s_act0
+    cmp dword [rbx + BS_DEVTOOLS_OPEN], 0
+    je .dt_s_act0
+    cmp dword [rbx + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    jne .dt_s_act0
+    mov eax, 1
+.dt_s_act0:
+    mov [rel g_fld_active], eax
+    mov dword [rel g_fld_fg], 0xFFE6EDF3
+    mov dword [rel g_fld_selbg], 0xFF2F6FEB
+    mov dword [rel g_fld_caret], 0xFF58A6FF
+    mov dword [rel g_fld_flags], LFLAG_MONO
+    mov dword [rel g_fld_caret_h], 18
+    lea rax, [rbx + BS_STYLE_TEXT_X]
+    mov [rel g_fld_geom], rax
+    mov rdi, r13
+    mov rsi, rbx
+    call lay_draw_field_text
+    mov qword [rel g_fld_geom], 0
+
+.dt_ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; layout_item_geom(rdi=state, esi=node_idx, edx=kind, rcx=out16) -> eax=1/0
+; Finds the first layout item matching node_idx and kind; writes
+; [out+0]=x [out+4]=y [out+8]=w [out+12]=h (document coordinates).
+; ============================================================================
+layout_item_geom:
+    test rdi, rdi
+    jz .no
+    test rcx, rcx
+    jz .no
+    mov r8, [rdi + BS_LAYOUT + LAY_ITEMS_PTR]
+    test r8, r8
+    jz .no
+    mov r9d, [rdi + BS_LAYOUT + LAY_ITEM_COUNT]
+    xor r10d, r10d
+.loop:
+    cmp r10d, r9d
+    jge .no
+    mov rax, r10
+    shl rax, 6
+    lea r11, [r8 + rax]
+    cmp dword [r11 + LITEM_KIND], edx
+    jne .next
+    cmp dword [r11 + LITEM_NODE_IDX], esi
+    jne .next
+    mov eax, [r11 + LITEM_X]
+    mov [rcx + 0], eax
+    mov eax, [r11 + LITEM_Y]
+    mov [rcx + 4], eax
+    mov eax, [r11 + LITEM_W]
+    mov [rcx + 8], eax
+    mov eax, [r11 + LITEM_H]
+    mov [rcx + 12], eax
+    mov eax, 1
+    ret
+.next:
+    inc r10d
+    jmp .loop
+.no:
+    xor eax, eax
     ret
 
 %ifidn __OUTPUT_FORMAT__, elf64
