@@ -279,7 +279,7 @@ about_html_p1:
     db "</style></head><body>"
     db "<div class='hero'><center>"
     db "<h1>Assemblium v0.11.0</h1>"
-    db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    db "<p class='dim'>Experimental Pure x86-64 NASM Assembly Web Browser (Not a Chrome Replacement) &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0

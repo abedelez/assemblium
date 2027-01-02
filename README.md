@@ -4,7 +4,9 @@
 
 <br><br>
 
-**A real, working modern web &amp; AI-agent browser authored 100% directly in pure x86-64 NASM assembly — `< 1 MB` static binary, zero libc, zero C/C++/Rust, zero external libraries — shipping natively for Linux, Windows (Authenticode-signed), and macOS.**
+**An experimental web &amp; AI-agent browser authored 100% directly in pure x86-64 NASM assembly — `< 1 MB` static binary, zero libc, zero C/C++/Rust, zero external libraries — shipping natively for Linux, Windows (Authenticode-signed), and macOS.**
+
+> **Note:** Assemblium is an experimental browser engine built to explore how much of the modern web can fit in under 1 MB of pure assembly — it is **not** a Chrome/Chromium replacement for daily browsing. See [Honest Scope &amp; Explicit Limitations](#honest-scope) below for exact boundaries.
 
 [![Binary Size](https://img.shields.io/badge/Linux%20ELF-944.6%20KB-0ea5e9?style=for-the-badge)](BENCHMARKS.md)
 [![Dependencies](https://img.shields.io/badge/Shared%20Libs-0-10b981?style=for-the-badge)](#verify-zero-dependencies)
@@ -386,6 +388,7 @@ make release                          # Packages build/release/assemblium-v0.11.
 
 </details>
 
+<a id="honest-scope"></a>
 <details>
 <summary><strong>Honest Scope &amp; Explicit Limitations (v0.11.0)</strong></summary>
 
