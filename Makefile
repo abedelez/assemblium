@@ -105,6 +105,7 @@ MACOS_OBJS := $(patsubst src/%.asm,build/macos/%.o,$(SRCS_COMMON) $(SRCS_MACOS))
 WIN64_LIBS := kernel32.lib ws2_32.lib user32.lib gdi32.lib bcrypt.lib crypt32.lib winmm.lib
 MACOS_SDK  ?= $(shell xcrun --show-sdk-path 2>/dev/null)
 MACOS_LD_FLAGS := -arch x86_64 -platform_version macos 13.0 13.0 -e _main -dead_strip \
+	-exported_symbol _main -no_function_starts -no_data_in_code_info \
 	$(if $(MACOS_SDK),-syslibroot $(MACOS_SDK)) \
 	-lSystem -lobjc -framework AppKit -framework CoreGraphics -framework Foundation -framework AudioToolbox
 
@@ -170,11 +171,11 @@ bench-chromium: assemblium
 	@python3 benchmarks/run_chromium_bench.py
 
 release: assemblium
-	@mkdir -p build/release/assemblium-v0.10.1-linux-x86_64
-	@cp assemblium LICENSE README.md BENCHMARKS.md Dockerfile build/release/assemblium-v0.10.1-linux-x86_64/
-	@tar -czf build/release/assemblium-v0.10.1-linux-x86_64.tar.gz -C build/release assemblium-v0.10.1-linux-x86_64
-	@(cd build/release && sha256sum assemblium-v0.10.1-linux-x86_64.tar.gz > SHA256SUMS)
-	@ls -lh build/release/assemblium-v0.10.1-linux-x86_64.tar.gz
+	@mkdir -p build/release/assemblium-v0.11.0-linux-x86_64
+	@cp assemblium LICENSE README.md BENCHMARKS.md Dockerfile build/release/assemblium-v0.11.0-linux-x86_64/
+	@tar -czf build/release/assemblium-v0.11.0-linux-x86_64.tar.gz -C build/release assemblium-v0.11.0-linux-x86_64
+	@(cd build/release && sha256sum assemblium-v0.11.0-linux-x86_64.tar.gz > SHA256SUMS)
+	@ls -lh build/release/assemblium-v0.11.0-linux-x86_64.tar.gz
 	@cat build/release/SHA256SUMS
 
 clean:

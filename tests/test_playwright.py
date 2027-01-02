@@ -40,7 +40,7 @@ TEST_HTML = f"""<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1 id="headline">Assemblium v0.10.1 Stock Playwright</h1>
+    <h1 id="headline">Assemblium v0.11.0 Stock Playwright</h1>
     <p id="status">Pure x86-64 NASM Assembly Browser connected via CDP.</p>
   </div>
 </body>
@@ -125,7 +125,7 @@ def run_playwright_test(binary: str = "./assemblium") -> None:
             except Exception:
                 time.sleep(0.05)
         assert ver is not None, "Assemblium CDP server did not start"
-        assert "Assemblium/0.10" in ver.get("Browser", ""), ver
+        assert "Assemblium/0.11.0" in ver.get("Browser", ""), ver
         assert "/devtools/browser/1" in ver.get("webSocketDebuggerUrl", ""), ver
 
         # Run unmodified stock playwright-core connectOverCDP workflow

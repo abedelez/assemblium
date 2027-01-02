@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Assemblium v0.10.1 Cross-Platform Native Smoke Test Suite
+Assemblium v0.11.0 Cross-Platform Native Smoke Test Suite
 Runs identically on Linux x86-64, Windows x64, and macOS (Intel & Apple Silicon Rosetta 2).
 
 Usage:
@@ -115,7 +115,7 @@ def test_version(bin_path):
     rc, out, err = run_bin(bin_path, ["--version"])
     combined = out + err
     assert rc == 0, f"--version exited {rc}: {combined}"
-    assert "Assemblium 0.10.1" in combined, f"Expected 'Assemblium 0.10.1' in --version, got: {combined!r}"
+    assert "Assemblium 0.11.0" in combined, f"Expected 'Assemblium 0.11.0' in --version, got: {combined!r}"
     print(f"  [PASS] 2. --version: {combined.strip()}")
 
 
@@ -261,7 +261,7 @@ def test_fail_closed_x509(bin_path, tmpdir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Assemblium v0.10.1 Cross-Platform Native Smoke Suite")
+    parser = argparse.ArgumentParser(description="Assemblium v0.11.0 Cross-Platform Native Smoke Suite")
     parser.add_argument("--bin", required=True, help="Path to assemblium binary")
     args = parser.parse_args()
 

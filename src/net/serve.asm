@@ -108,7 +108,7 @@ http_health_resp:   db "HTTP/1.1 200 OK", 13, 10
                     db "Content-Type: application/json", 13, 10
                     db "Connection: close", 13, 10
                     db "Content-Length: 56", 13, 10, 13, 10
-                    db '{"status":"ok","version":"0.10.1","engine":"assemblium"}'
+                    db '{"status":"ok","version":"0.11.0","engine":"assemblium"}'
 http_health_len     equ $ - http_health_resp
 
 ; JSON response fragments

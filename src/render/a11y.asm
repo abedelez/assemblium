@@ -1,5 +1,5 @@
 ; src/render/a11y.asm - Compact Accessibility Ref Tree & Set-of-Mark Visual Grounding
-; Assemblium v0.10.1 - 100% Pure x86-64 NASM Assembly (Zero C, Zero libc)
+; Assemblium v0.11.0 - 100% Pure x86-64 NASM Assembly (Zero C, Zero libc)
 
 %include "abi.inc"
 

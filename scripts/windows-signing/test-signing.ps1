@@ -1,7 +1,7 @@
 # MIT License - Zero-secret CI verification of Windows PE metadata, TOTP (bare Base32 & otpauth://), pinned configs, and dry-run signing
 param(
     [Parameter(Mandatory)][string]$BinaryPath,
-    [string]$ExpectedVersion = "0.10.1.0"
+    [string]$ExpectedVersion = "0.11.0.0"
 )
 
 $ErrorActionPreference = "Stop"

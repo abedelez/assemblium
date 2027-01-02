@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stateful 10-Tool AI-Agent MCP Action Loop E2E Test for Assemblium v0.10.1.
+"""Stateful 10-Tool AI-Agent MCP Action Loop E2E Test for Assemblium v0.11.0.
 
 Tests the full stateful agent workflow over stdio JSON-RPC 2.0:
   initialize -> tools/list (all 10 tools) -> assemblium_navigate ->
@@ -158,7 +158,7 @@ def run_mcp_actions_test(binary: str = "./assemblium") -> None:
             "capabilities": {},
             "clientInfo": {"name": "test_mcp_actions", "version": "1.0"},
         })
-        assert init["result"]["serverInfo"]["version"] == "0.10.1", init
+        assert init["result"]["serverInfo"]["version"] == "0.11.0", init
         client.send_raw({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         # 2. tools/list -> verify all 10 tools

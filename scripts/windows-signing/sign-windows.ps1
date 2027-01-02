@@ -1,7 +1,7 @@
 # MIT License - Authenticode-sign assemblium.exe via Certum SimplySign (Win32 user32.dll) + Microsoft signtool.exe
 param(
     [string]$BinaryPath = "",
-    [string]$Version = "v0.10.1",
+    [string]$Version = "v0.11.0",
     [string]$OutDir = "dist",
     [string]$CertConfigPath = (Join-Path $PSScriptRoot "certificate.txt"),
     [switch]$DryRunSelfSigned,

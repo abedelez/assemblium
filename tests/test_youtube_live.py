@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 tests/test_youtube_live.py
-Assemblium v0.10.1 End-to-End Verification:
+Assemblium v0.11.0 End-to-End Verification:
   1. Hard Zero-Site-Specific-Hack Audit (0 YouTube/Polymer/googlevideo strings in src/ or include/)
   2. Real Local Web-Components (Custom Elements v1 + Shadow DOM + <slot> + :host CSS)
      + MediaSource (MSE) + Real ffmpeg H.264 Main Profile CABAC + AAC-LC Video App E2E
@@ -248,4 +248,4 @@ if __name__ == "__main__":
     test_zero_site_specific_hacks()
     test_webcomponents_mse_video_app()
     test_live_youtube_honest()
-    print("=== ALL v0.10.1 WEB COMPONENTS / MSE / YOUTUBE AUDIT TESTS PASSED ===")
+    print("=== ALL v0.11.0 WEB COMPONENTS / MSE / YOUTUBE AUDIT TESTS PASSED ===")

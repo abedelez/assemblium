@@ -116,7 +116,7 @@ t_navigate_l        equ $ - t_navigate
 
 ; JSON-RPC 2.0 response fragments (all strictly single-line; caller appends '\n')
 j_rpc_pre:          db '{"jsonrpc":"2.0","id":', 0
-j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.10.1"}}}', 0
+j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.11.0"}}}', 0
 j_ping_res:         db ',"result":{}}', 0
 
 ; Raw-DEFLATE compressed JSON-RPC schema & response strings (level 9, 2910 -> 726 B)

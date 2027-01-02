@@ -428,7 +428,7 @@ extern js_run_module, js_module_reset
 %define VM_FUNCS_OFF    898809600 ; 1048576 * 384 = 402653184 -> 1301462784
 %define VM_TOTAL_SIZE   1301463040 ; 1301462784 rounded up to 4096
 %define VM_ARENA_CAP    2147418112 ; ~2 GB demand-paged arena (0 KB RSS until touched!)
-%define VM_MAX_STEPS    250000000
+%define VM_MAX_STEPS    12000000
 %define VM_MAX_DEPTH    1024
 
 ; Token Kinds
@@ -3894,7 +3894,12 @@ js_lex_next:
     cmp dword [rel g_js_timed_out], 0
     jne .steps_hit
     inc dword [rbx + VM_STEPS]
-    cmp dword [rbx + VM_STEPS], VM_MAX_STEPS
+    mov eax, VM_MAX_STEPS
+    cmp qword [rel g_js_drain_deadline], 0
+    je .steps_cmp
+    mov eax, 250000000
+.steps_cmp:
+    cmp [rbx + VM_STEPS], eax
     ja .steps_hit
     ; Enforce wall-clock execution deadline inside long-running JS loops & nested callbacks
     ; using monotonic g_js_dl_ticks (never reset by per-callback VM_STEPS=0!)

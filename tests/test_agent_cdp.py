@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive CDP + Stock Playwright E2E Test Suite for Assemblium v0.10.1.
+"""Interactive CDP + Stock Playwright E2E Test Suite for Assemblium v0.11.0.
 
 Part A: Direct WebSocket CDP tests for:
   - Accessibility.getFullAXTree
@@ -206,7 +206,7 @@ def run_direct_cdp_tests(binary: str, http_port: int) -> None:
     )
     try:
         ver = wait_cdp_version(cdp_port)
-        assert "Assemblium/0.10.1" in ver.get("Browser", ""), ver
+        assert "Assemblium/0.11.0" in ver.get("Browser", ""), ver
 
         ws = MinimalCdpWs("127.0.0.1", cdp_port, "/devtools/page/1")
         try:

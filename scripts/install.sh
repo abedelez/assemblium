@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Assemblium v0.10.1 Installer (Linux x86_64 & macOS x86_64 / arm64 via Rosetta 2)
+# Assemblium v0.11.0 Installer (Linux x86_64 & macOS x86_64 / arm64 via Rosetta 2)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.sh | bash
 # Optional environment overrides:
-#   ASSEMBLIUM_VERSION=0.10.1
+#   ASSEMBLIUM_VERSION=0.11.0
 #   ASSEMBLIUM_REPO=abedelez/assemblium
-#   ASSEMBLIUM_BASE_URL=https://github.com/abedelez/assemblium/releases/download/v0.10.1
+#   ASSEMBLIUM_BASE_URL=https://github.com/abedelez/assemblium/releases/download/v0.11.0
 #   ASSEMBLIUM_INSTALL_DIR=/usr/local/bin
 
 set -euo pipefail
 
-VERSION="${ASSEMBLIUM_VERSION:-0.10.1}"
+VERSION="${ASSEMBLIUM_VERSION:-0.11.0}"
 VERSION="${VERSION#v}"
 REPO="${ASSEMBLIUM_REPO:-abedelez/assemblium}"
 BASE_URL="${ASSEMBLIUM_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}"

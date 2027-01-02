@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemblium v0.10.1 Comprehensive Automated Test Suite (`make test`)."""
+"""Assemblium v0.11.0 Comprehensive Automated Test Suite (`make test`)."""
 
 import base64
 import gzip
@@ -44,7 +44,7 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium 0.10.1" in r.stdout
+        assert b"Assemblium 0.11.0" in r.stdout
     p50 = statistics.median(times)
     assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
@@ -332,9 +332,9 @@ def test_raycaster_canvas_and_jit():
 
 def test_about_page():
     r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.10.1" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "Assemblium v0.11.0" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
     assert "4 raw clone+futex" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about v0.10.1 page (live ELF size + CPUID + 4 clone/futex workers)")
+    print("[PASS] Built-in assemblium://about v0.11.0 page (live ELF size + CPUID + 4 clone/futex workers)")
 
 
 def test_site_isolation():
@@ -837,7 +837,7 @@ def test_v10_youtube_webcomponents():
 
 
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.10.1 Test Suite ===")
+    print("=== Running Assemblium v0.11.0 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
