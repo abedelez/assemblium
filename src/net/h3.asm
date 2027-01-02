@@ -10,6 +10,7 @@ extern sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_eq_ci, str_find_substr_ci, u64_to_dec, dec_to_i64, url_parse
 extern dns_resolve
+extern g_form_ctype, g_form_ctype_len
 extern inflate_gzip, inflate_zlib, inflate_raw
 extern brotli_decompress
 extern hpack_huffman_decode
@@ -938,8 +939,21 @@ h3_fetch:
     cmp dword [rbp - H3_METHOD], HTTP_POST
     jne .wrap_hdrs
     ; content-type: application/x-www-form-urlencoded (static 47 = 0xEF)
+    cmp qword [rel g_form_ctype_len], 0
+    jne .h3_custom_ct
     mov byte [rdi], 0xEF
     inc rdi
+    jmp .h3_ct_done
+.h3_custom_ct:
+    ; literal with static name reference: content-type = index 44 (4-bit prefix 15 + 29)
+    mov byte [rdi], 0x5F
+    mov byte [rdi + 1], 0x1D
+    add rdi, 2
+    mov rsi, [rel g_form_ctype]
+    mov rdx, [rel g_form_ctype_len]
+    call qpack_encode_str
+    mov rdi, rax
+.h3_ct_done:
     ; content-length (static 4 = 0x54)
     mov byte [rdi], 0x54
     inc rdi

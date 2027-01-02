@@ -46,10 +46,12 @@ str_std_hdrs_rest:
 str_std_hdrs_rest_len equ $ - str_std_hdrs_rest
 str_proxy_auth_hdr: db "Proxy-Authorization: Basic "
 str_proxy_auth_len  equ $ - str_proxy_auth_hdr
-str_post_hdrs:
-    db "Content-Type: application/x-www-form-urlencoded", 13, 10
-    db "Content-Length: "
-str_post_hdrs_len   equ $ - str_post_hdrs
+str_post_ct:        db "Content-Type: "
+str_post_ct_len     equ $ - str_post_ct
+str_post_urlenc:    db "application/x-www-form-urlencoded"
+str_post_urlenc_len equ $ - str_post_urlenc
+str_post_cl:        db 13, 10, "Content-Length: "
+str_post_cl_len     equ $ - str_post_cl
 str_crlf:           db 13, 10
 str_crlf2:          db 13, 10, 13, 10
 str_lf2:            db 10, 10
@@ -218,6 +220,9 @@ g_proxy_auth_b64:   resb 384
 
 ; Custom User-Agent & Custom Headers
 align 8
+; POST Content-Type override set by form submission (multipart); len 0 = urlencoded
+g_form_ctype:       resq 1
+g_form_ctype_len:   resq 1
 g_custom_ua_len:    resd 1
 g_custom_hdr_count: resd 1
 g_custom_ua:        resb 256
@@ -246,6 +251,7 @@ global http_set_user_agent, http_set_timeout_ms
 global http_cookie_init, http_cookie_save
 global http_cookie_get_all_json, http_cookie_set_cdp, http_cookie_delete_cdp
 global http_fetch_parallel
+global g_form_ctype, g_form_ctype_len
 
 ; ============================================================================
 ; Tiny Atomic Spinlock Helpers (rdi = lock_ptr)
@@ -5100,8 +5106,25 @@ http_fetch:
     jne .end_hdrs
     mov rdi, r12
     mov rsi, r13
-    lea rdx, [rel str_post_hdrs]
-    mov ecx, str_post_hdrs_len
+    lea rdx, [rel str_post_ct]
+    mov ecx, str_post_ct_len
+    mov r8, r14
+    call buf_append
+    mov rdi, r12
+    mov rsi, rax
+    lea rdx, [rel str_post_urlenc]
+    mov ecx, str_post_urlenc_len
+    cmp qword [rel g_form_ctype_len], 0
+    je .ct_default
+    mov rdx, [rel g_form_ctype]
+    mov rcx, [rel g_form_ctype_len]
+.ct_default:
+    mov r8, r14
+    call buf_append
+    mov rdi, r12
+    mov rsi, rax
+    lea rdx, [rel str_post_cl]
+    mov ecx, str_post_cl_len
     mov r8, r14
     call buf_append
     mov r13, rax

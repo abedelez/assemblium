@@ -19,6 +19,7 @@ SRCS_COMMON := \
 	src/sys/extensions.asm \
 	src/mem.asm \
 	src/util.asm \
+	src/form.asm \
 	src/net/dns.asm \
 	src/net/x509.asm \
 	src/net/mlkem768.asm \

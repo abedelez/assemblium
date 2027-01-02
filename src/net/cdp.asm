@@ -32,7 +32,7 @@ extern u64_to_dec, i64_to_dec, dec_to_i64, hex_to_u64
 extern url_parse, url_resolve
 
 ; Browser / DOM / JS / Render / A11y / Cookie externs
-extern browser_navigate, browser_submit_form
+extern browser_navigate, browser_submit_form, form_note_typed
 extern dom_query_selector, dom_query_selector_all, dom_get_outer_html
 extern dom_get_attr, dom_set_attr, dom_get_text_content
 extern js_eval, js_trigger_click, js_dispatch_key
@@ -220,6 +220,9 @@ m_dom_desc:     db "DOM.describeNode"
 m_dom_desc_l    equ $ - m_dom_desc
 m_dom_resolve:  db "DOM.resolveNode"
 m_dom_resolve_l equ $ - m_dom_resolve
+m_dom_setfiles: db "DOM.setFileInputFiles"
+m_dom_setfiles_l equ $ - m_dom_setfiles
+k_files:        db "files"
 m_css_set_txt:  db "CSS.setStyleTexts"
 m_css_set_txt_l equ $ - m_css_set_txt
 m_a11y_tree:    db "Accessibility.getFullAXTree"
@@ -3302,6 +3305,7 @@ cdp_dispatch_json:
     CDP_M m_dom_quads,   m_dom_quads_l,   .h_dom_quads
     CDP_M m_dom_desc,    m_dom_desc_l,    .h_dom_desc
     CDP_M m_dom_resolve, m_dom_resolve_l, .h_dom_resolve
+    CDP_M m_dom_setfiles, m_dom_setfiles_l, .h_dom_setfiles
     CDP_M m_inp_mouse,   m_inp_mouse_l,   .h_inp_mouse
     CDP_M m_inp_key,     m_inp_key_l,     .h_inp_key
     CDP_M m_inp_text,    m_inp_text_l,    .h_inp_text
@@ -4936,6 +4940,48 @@ cdp_dispatch_json:
     call buf_append_cstr
     mov r15, rax
     jmp .send_tx
+
+; --- DOM.setFileInputFiles: files[0] is the path an <input type=file> uploads
+; (only the first file; an empty list clears the choice) ---
+.h_dom_setfiles:
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov qword [rsp + 32], 0
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_resolve_dom_param
+    test eax, eax
+    js .h_empty_ok
+    mov r14d, eax
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_files]
+    mov ecx, 5
+    call json_find_key_in_obj
+    test rax, rax
+    js .sf_set
+    mov rdi, [rsp + 8]
+    add rdi, rax
+    mov rsi, [rsp + 16]
+    sub rsi, rax
+    cmp byte [rdi], '['
+    jne .sf_parse
+    inc rdi
+    dec rsi
+.sf_parse:
+    mov rdx, r13
+    mov ecx, 256
+    call json_parse_string
+    test rax, rax
+    jle .sf_set
+    mov [rsp + 32], rax
+.sf_set:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    mov rdx, r13
+    mov rcx, [rsp + 32]
+    call form_note_typed
+    jmp .h_empty_ok
 
 ; --- Method 28: Input.dispatchMouseEvent ---
 .h_inp_mouse:
