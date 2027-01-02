@@ -7,6 +7,7 @@ extern sys_write_all, mem_copy, mem_zero
 
 section .rodata
 hex_digits:     db "0123456789abcdef"
+hex_digits_uc:  db "0123456789ABCDEF"
 str_http_pre:   db "http://"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
@@ -1050,13 +1051,13 @@ url_resolve:
 url_encode:
     xor r8, r8                  ; in idx
     xor r9, r9                  ; out idx
-    lea r10, [rel hex_digits]
+    lea r10, [rel hex_digits_uc]  ; uppercase like WHATWG/Chrome
     dec rcx                     ; reserve NUL
 .loop:
     cmp r8, rsi
     jae .done
     movzx eax, byte [rdi + r8]
-    ; Unreserved: A-Z a-z 0-9 - _ . ~
+    ; Safe: A-Z a-z 0-9 - _ . * (WHATWG application/x-www-form-urlencoded)
     cmp al, 'A'
     jb .chk_dig
     cmp al, 'Z'
@@ -1065,8 +1066,6 @@ url_encode:
     jb .chk_special
     cmp al, 'z'
     jbe .safe
-    cmp al, '~'
-    je .safe
     jmp .esc
 .chk_dig:
     cmp al, '0'
@@ -1082,6 +1081,8 @@ url_encode:
     cmp al, '-'
     je .safe
     cmp al, '.'
+    je .safe
+    cmp al, '*'                 ; WHATWG form-urlencoded keeps * and escapes ~
     je .safe
     cmp al, ' '
     je .space

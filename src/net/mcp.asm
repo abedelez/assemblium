@@ -26,6 +26,7 @@ extern sys_nanosleep, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, arena_alloc
 extern str_len, str_eq, str_eq_ci, str_find_substr, u64_to_dec, i64_to_dec, dec_to_i64
 extern url_resolve
+extern form_radio_select
 extern browser_navigate, browser_submit_form
 extern cli_render_markdown, cli_render_links
 extern fb_resize, layout_build, layout_paint
@@ -1898,7 +1899,7 @@ mcp_dispatch_line:
     mov ecx, 5
     call str_eq_ci
     test eax, eax
-    jnz .clk_toggle
+    jnz .clk_radio
     mov rdi, [rsp + DL_TMP0]
     mov rsi, [rsp + DL_TMP1]
     lea rdx, [rel v_submit]
@@ -1919,6 +1920,16 @@ mcp_dispatch_line:
     lea rdi, [r12 + BS_DOC]
     mov esi, r14d
     call mcp_toggle_checked
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    jmp .clk_finish
+
+.clk_radio:
+    ; a radio is only ever checked by a click; the others of its group are cleared
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call form_radio_select
     lea rdi, [r12 + BS_DOC]
     mov esi, r14d
     call js_trigger_click
